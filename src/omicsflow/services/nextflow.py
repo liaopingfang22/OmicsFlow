@@ -82,6 +82,7 @@ class NextflowService:
         *,
         resume: bool = False,
         report: bool = True,
+        work_dir: Optional[str] = None,
     ) -> list[str]:
         """Build the argv for a run. Pure function — easy to unit test.
 
@@ -110,7 +111,23 @@ class NextflowService:
             str(run_id),
         ]
 
+        # ``-w`` (== -work-dir) must point at the *same* directory on every
+        # attempt: ``-resume`` looks up previous task caches inside it. Without
+        # an explicit work dir Nextflow uses its default, so a resumed run finds
+        # nothing to reuse and silently re-executes everything -- -resume looks
+        # enabled while doing nothing.
+        if work_dir:
+            cmd.extend(["-w", str(work_dir)])
+
         if resume:
+            # ``-name`` and ``-resume`` must not be combined: Nextflow records
+            # the run name, and a second run with the same name is rejected
+            # outright ("Run name has already been used"), so a "resume" click
+            # would fail instead of resuming. Resuming therefore drops the name
+            # and keeps the work dir, which is what carries the task cache.
+            if "-name" in cmd:
+                idx = cmd.index("-name")
+                del cmd[idx:idx + 2]
             cmd.append("-resume")
         if report:
             cmd.extend(["-with-report", "report.html"])
@@ -143,7 +160,9 @@ class NextflowService:
         from omicsflow.services.paths import storage_layout
 
         work_dir = storage_layout.run_dir(run_id)
-        cmd = self.build_command(workflow_name, input_files, params, run_id)
+        cmd = self.build_command(
+            workflow_name, input_files, params, run_id, work_dir=str(work_dir / "work")
+        )
 
         if not self.is_available():
             return {

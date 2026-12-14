@@ -256,3 +256,59 @@ async def test_password_verification_does_not_stall_the_event_loop():
         f"event loop stalled for {max(gaps):.0f} ms during password verification; "
         "bcrypt is still running on the loop"
     )
+
+
+# ---------------------------------------------------------------------------
+# Nextflow CLI semantics, verified against a real Nextflow 26.10.8 install.
+#
+# These encode behaviour that only shows up when the binary actually runs:
+# a plausible-looking command line that Nextflow rejects, or accepts while
+# doing nothing, is worse than a missing feature.
+# ---------------------------------------------------------------------------
+
+
+def test_resume_never_combines_with_name():
+    """``-name`` + ``-resume`` makes Nextflow reject the run outright.
+
+    Nextflow records the run name; a second run reusing it fails with
+    "Run name has already been used". So a resume click would error instead of
+    resuming. The flag pair must therefore be mutually exclusive.
+    """
+    from omicsflow.services.nextflow import NextflowService
+
+    cmd = NextflowService().build_command(
+        "rnaseq_workflow", {}, {}, "same", resume=True, work_dir="/tmp/wd"
+    )
+    assert "-resume" in cmd
+    assert "-name" not in cmd, "resume must drop -name or Nextflow rejects the run"
+    assert "same" not in cmd, "the run name leaked into the resumed command"
+
+
+def test_work_dir_is_pinned_so_resume_can_find_the_cache():
+    """``-resume`` looks for task caches under ``-w``.
+
+    Without an explicit work dir Nextflow uses its default location, so a
+    resumed run finds nothing to reuse and re-executes everything: the flag
+    looks enabled while doing nothing.
+    """
+    from omicsflow.services.nextflow import NextflowService
+
+    svc = NextflowService()
+    with_wd = svc.build_command("rnaseq_workflow", {}, {}, "r1", work_dir="/tmp/wd")
+    assert "-w" in with_wd
+    assert with_wd[with_wd.index("-w") + 1] == "/tmp/wd"
+
+    no_wd = svc.build_command("rnaseq_workflow", {}, {}, "r1")
+    assert "-w" not in no_wd, "a run without a work dir must not invent one"
+
+
+def test_run_workflow_pins_a_per_run_work_dir(monkeypatch, tmp_path):
+    """A real launch must tie the work dir to the run, not to the cwd."""
+    import inspect
+
+    from omicsflow.services import nextflow as mod
+
+    src = inspect.getsource(mod.NextflowService.run_workflow)
+    assert "work_dir=str(work_dir" in src.replace(" ", ""), (
+        "run_workflow must pass its own work dir, otherwise -resume cannot reuse anything"
+    )
