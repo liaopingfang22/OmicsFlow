@@ -204,12 +204,39 @@ class NextflowService:
 
     @staticmethod
     def _tail(path: Path, n: int) -> str:
+        """Return the last ``n`` lines without reading the whole file.
+
+        ``readlines()`` on a multi-gigabyte Nextflow log loads all of it into
+        RAM just to keep the final lines. Read a bounded window from the end
+        instead, growing it only if the window held too few lines.
+        """
         try:
-            with open(path, "r", errors="replace") as fh:
-                lines = fh.readlines()
+            size = path.stat().st_size
+            if size == 0:
+                return ""
+            with open(path, "rb") as fh:
+                window = min(size, 64 * 1024)
+                while True:
+                    fh.seek(size - window)
+                    data = fh.read(window)
+                    # Trailing newline means the final line is complete; count
+                    # n separators to guarantee n full lines before the tail.
+                    if data.count(b"\n") > n or window >= size:
+                        break
+                    window = min(size, window * 4)
+
+            lines = data.split(b"\n")
+            if window < size:
+                # The window almost certainly starts mid-line; drop that stub.
+                lines = lines[1:]
+            if lines and lines[-1] == b"":
+                # A file ending in "\n" yields a trailing empty element that is
+                # not a line. Dropping it keeps the count exact for callers.
+                lines = lines[:-1]
+            tail = lines[-n:] if len(lines) > n else lines
+            return b"\n".join(tail).decode("utf-8", errors="replace").strip()
         except OSError:
             return ""
-        return "".join(lines[-n:]).strip()
 
     async def get_task_status(self, run_id: str) -> dict:
         from omicsflow.services.paths import storage_layout

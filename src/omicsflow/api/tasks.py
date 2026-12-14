@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, status, WebSocket, WebSocketDisconnect, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import List
@@ -50,9 +50,17 @@ async def create_task(
 async def list_tasks(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
+    limit: int = Query(100, ge=1, le=500, description="page size"),
+    offset: int = Query(0, ge=0, description="rows to skip"),
 ):
+    # Unbounded: a lab that has run a few thousand tasks would fetch every row
+    # on each dashboard poll. Paged, with a hard ceiling the caller cannot raise.
     result = await db.execute(
-        select(Task).where(Task.owner_id == current_user.id).order_by(Task.created_at.desc())
+        select(Task)
+        .where(Task.owner_id == current_user.id)
+        .order_by(Task.created_at.desc())
+        .limit(limit)
+        .offset(offset)
     )
     tasks = result.scalars().all()
     return tasks

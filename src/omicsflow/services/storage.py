@@ -16,9 +16,18 @@ import os
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import AsyncIterator, Optional
 
 import aiofiles
+
+
+class UploadTooLarge(Exception):
+    """Raised when an upload body exceeds the configured ceiling."""
+
+    def __init__(self, seen: int, limit: int) -> None:
+        self.seen = seen
+        self.limit = limit
+        super().__init__(f"upload exceeded the {limit} byte limit (stopped at {seen})")
 
 
 class StorageService:
@@ -44,6 +53,65 @@ class StorageService:
         return target
 
     # ----------------------------------------------------------------- upload
+    async def save_stream(
+        self,
+        stream: AsyncIterator[bytes],
+        filename: str,
+        user_id: str,
+        *,
+        max_bytes: Optional[int] = None,
+        chunk_size: int = 1024 * 1024,
+    ) -> dict:
+        """Write an upload to disk in chunks, never holding it in memory.
+
+        The old path was ``await file.read()`` then ``upload_file(content)``.
+        With ``max_upload_size`` set to 10 GB, one BAM would be materialised in
+        RAM in full and the container would be OOM-killed instead of returning
+        a clear error. This streams to a ``.part`` file in the destination
+        directory, hashing as it goes, and only renames to the final name once
+        the whole body has been received.
+
+        Exceeding ``max_bytes`` raises :class:`UploadTooLarge` and removes the
+        partial file, so a rejected upload never appears as a dataset.
+        """
+        user_dir = self._ensure(self.storage_path / user_id)
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_filename = "".join(
+            c if c.isalnum() or c in "._-" else "_" for c in (filename or "upload")
+        )
+        dest_path = user_dir / f"{timestamp}_{safe_filename}"
+        temp_path = dest_path.with_name(dest_path.name + ".part")
+
+        digest = hashlib.sha256()
+        total = 0
+
+        try:
+            async with aiofiles.open(temp_path, "wb") as fh:
+                async for chunk in stream:
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if max_bytes is not None and total > max_bytes:
+                        raise UploadTooLarge(total, max_bytes)
+                    digest.update(chunk)
+                    await fh.write(chunk)
+            os.replace(temp_path, dest_path)
+        except BaseException:
+            # Never leave a .part behind on failure or client disconnect.
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        return {
+            "path": str(dest_path),
+            "size": total,
+            "checksum": digest.hexdigest(),
+            "filename": safe_filename,
+        }
+
     async def upload_file(self, file_content: bytes, filename: str, user_id: str) -> dict:
         user_dir = self._ensure(self.storage_path / user_id)
 
