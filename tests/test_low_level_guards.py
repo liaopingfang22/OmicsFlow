@@ -267,21 +267,49 @@ async def test_password_verification_does_not_stall_the_event_loop():
 # ---------------------------------------------------------------------------
 
 
-def test_resume_never_combines_with_name():
-    """``-name`` + ``-resume`` makes Nextflow reject the run outright.
+def test_resume_gets_a_fresh_run_name():
+    """A resumed run must not reuse the original run name.
 
-    Nextflow records the run name; a second run reusing it fails with
-    "Run name has already been used". So a resume click would error instead of
-    resuming. The flag pair must therefore be mutually exclusive.
+    The narrow, verified constraint: Nextflow rejects reused run names with
+    "Run name has already been used", independent of ``-resume``. So a resume
+    attempt keeps ``-name`` (it is fine to combine) but changes it.
     """
     from omicsflow.services.nextflow import NextflowService
 
     cmd = NextflowService().build_command(
-        "rnaseq_workflow", {}, {}, "same", resume=True, work_dir="/tmp/wd"
+        "rnaseq_workflow", {}, {}, "run1", resume=True, work_dir="/tmp/wd"
     )
     assert "-resume" in cmd
-    assert "-name" not in cmd, "resume must drop -name or Nextflow rejects the run"
-    assert "same" not in cmd, "the run name leaked into the resumed command"
+    names = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-name"]
+    assert names, "resume should still pass -name (combining them is allowed)"
+    assert "run1" not in names, "reusing the original run name would be rejected"
+
+
+def test_resume_keeps_the_work_dir():
+    """``-resume`` is useless without ``-w``: the cache lives in the work dir."""
+    from omicsflow.services.nextflow import NextflowService
+
+    cmd = NextflowService().build_command(
+        "rnaseq_workflow", {}, {}, "run1", resume=True, work_dir="/tmp/wd"
+    )
+    assert "-w" in cmd and cmd[cmd.index("-w") + 1] == "/tmp/wd"
+
+
+def test_spawn_injects_jdk17_module_opens():
+    """Without ``--add-opens`` the task cache is never persisted.
+
+    JDK 17 blocks the reflective access Nextflow's Kryo serializer needs, so
+    every task record fails to persist and ``-resume`` silently re-runs
+    everything while looking like it worked. Verified on Nextflow 26.x: with
+    the flags the second run reports "cached: 1".
+    """
+    import inspect
+
+    from omicsflow.services import nextflow as mod
+
+    source = inspect.getsource(mod.NextflowService._spawn_and_wait)
+    assert "--add-opens=java.base/java.util=ALL-UNNAMED" in source
+    assert "NXF_OPTS" in source
 
 
 def test_work_dir_is_pinned_so_resume_can_find_the_cache():

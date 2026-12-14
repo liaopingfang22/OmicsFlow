@@ -120,15 +120,18 @@ class NextflowService:
             cmd.extend(["-w", str(work_dir)])
 
         if resume:
-            # ``-name`` and ``-resume`` must not be combined: Nextflow records
-            # the run name, and a second run with the same name is rejected
-            # outright ("Run name has already been used"), so a "resume" click
-            # would fail instead of resuming. Resuming therefore drops the name
-            # and keeps the work dir, which is what carries the task cache.
+            # ``-resume`` and ``-name`` are NOT mutually exclusive: Nextflow
+            # caches task records by session id and happily reuses a task under
+            # a new run name (verified: same hash, "cached: 1").
+            #
+            # The constraint is narrower and separate: reusing the SAME run name
+            # is rejected outright with "Run name has already been used",
+            # whether or not -resume is present. So a resume attempt must get a
+            # fresh name, not no name.
             if "-name" in cmd:
                 idx = cmd.index("-name")
                 del cmd[idx:idx + 2]
-            cmd.append("-resume")
+            cmd.extend(["-name", f"{run_id}-resume", "-resume"])
         if report:
             cmd.extend(["-with-report", "report.html"])
 
@@ -156,12 +159,16 @@ class NextflowService:
         input_files: dict,
         params: dict,
         run_id: str,
+        *,
+        resume: bool = False,
     ) -> dict:
         from omicsflow.services.paths import storage_layout
 
         work_dir = storage_layout.run_dir(run_id)
         cmd = self.build_command(
-            workflow_name, input_files, params, run_id, work_dir=str(work_dir / "work")
+            workflow_name, input_files, params, run_id,
+            work_dir=str(work_dir / "work"),
+            resume=resume,
         )
 
         if not self.is_available():
@@ -207,6 +214,17 @@ class NextflowService:
         Kept separate from :meth:`run_workflow` so the blocking part is an
         explicit, isolated call rather than something hidden inside ``async``.
         """
+        env = os.environ.copy()
+        # JDK 17+ blocks reflective access to java.util internals. Nextflow's
+        # Kryo serializer needs it; without these flags every task record fails
+        # to persist and ``-resume`` re-executes everything while appearing to
+        # work. Verified: with the flags the second run reports "cached: 1".
+        opens = [
+            "--add-opens=java.base/java.util=ALL-UNNAMED",
+            "--add-opens=java.base/java.lang=ALL-UNNAMED",
+        ]
+        env["NXF_OPTS"] = (env.get("NXF_OPTS", "") + " " + " ".join(opens)).strip()
+
         with open(log_path, "w") as log_file:
             process = subprocess.Popen(
                 cmd,
@@ -214,6 +232,7 @@ class NextflowService:
                 stderr=subprocess.STDOUT,
                 text=True,
                 cwd=str(work_dir),
+                env=env,
             )
             self._pids[run_id] = process.pid
             try:

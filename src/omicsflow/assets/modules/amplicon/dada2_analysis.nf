@@ -60,7 +60,8 @@ process DADA2_DADA {
 
     input:
     tuple val(sample), path(filtF), path(filtR)
-    path(errF), path(errR)
+    path(errF)
+    path(errR)
 
     output:
     tuple val(sample), path("${sample}_merged.rds"), emit: merged

@@ -1,12 +1,12 @@
 process SPATIAL_LOAD_VISIUM {
-    tag "SPATIAL_LOAD on ${sample}"
+    tag "SPATIAL_LOAD"
     container "quay.io/biocontainers/squidpy:1.4.1--pyhdfd78af_0"
 
     input:
     path(space_ranger_output)
 
     output:
-    path "${sample}_spatial.h5ad", emit: h5ad
+    path "spatial.h5ad", emit: h5ad
 
     script:
     """
@@ -18,7 +18,7 @@ process SPATIAL_LOAD_VISIUM {
     adata = sq.datasets.visium_hne_adata() if not Path("${space_ranger_output}").exists() \
         else sc.read_visium("${space_ranger_output}")
     adata.var_names_make_unique()
-    adata.write_h5ad("${sample}_spatial.h5ad")
+    adata.write_h5ad("spatial.h5ad")
     """
 }
 

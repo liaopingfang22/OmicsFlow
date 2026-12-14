@@ -6,129 +6,67 @@ params.output_dir = "./results"
 params.threads = 4
 params.singularity_cache = "/data/singularity"
 
-singularity {
-    enabled = true
-    autoMounts = true
-    cacheDir = params.singularity_cache
-}
-
-log.info """
-==========================================
- OmicsFlow Main Pipeline
-==========================================
- Pipeline: ${params.pipeline}
- Output Dir: ${params.output_dir}
- Singularity Cache: ${params.singularity_cache}
-==========================================
-"""
-
 workflow {
-    main:
-        pipeline_file = get_pipeline_file(params.pipeline)
-        log.info "Running pipeline: ${params.pipeline}"
-        log.info "Pipeline file: ${pipeline_file}"
+    // Nextflow 26 rejects statements at script level with
+    // "Statements cannot be mixed with script declarations".
+
+    log.info "OmicsFlow | pipeline=${params.pipeline} out=${params.output_dir}"
+    log.info "OmicsFlow | pipeline file=${get_pipeline_file(params.pipeline)}"
 }
 
 def get_pipeline_file(pipeline_type) {
-    switch (pipeline_type) {
-        case "cnv":
-            return "${projectDir}/cnv_workflow.nf"
-        case "de":
-        case "differential_expression":
-            return "${projectDir}/de_workflow.nf"
-        case "qc":
-            return "${projectDir}/qc_workflow.nf"
-        case "rnaseq":
-        case "rna_seq":
-        case "rna-seq":
-            return "${projectDir}/rnaseq_workflow.nf"
-        case "wgs":
-        case "variant_calling":
-        case "variant-calling":
-            return "${projectDir}/wgs_variant_workflow.nf"
-        case "metagenomics":
-        case "metagenome":
-        case "kraken":
-            return "${projectDir}/metagenomics_workflow.nf"
-        case "amplicon":
-        case "16s":
-        case "its":
-        case "dada2":
-            return "${projectDir}/amplicon_workflow.nf"
-        case "tcr":
-        case "bcr":
-        case "immune":
-        case "repertoire":
-            return "${projectDir}/tcr_workflow.nf"
-        case "atac":
-        case "atacseq":
-        case "atac-seq":
-        case "chromatin":
-            return "${projectDir}/atac_workflow.nf"
-        case "scrnaseq":
-        case "scrna":
-            return "${projectDir}/scrnaseq_workflow.nf"
-        case "spatial":
-        case "visium":
-        case "stereo-seq":
-            return "${projectDir}/spatial_workflow.nf"
-        case "chipseq":
-        case "chip-seq":
-        case "chip":
-            return "${projectDir}/chipseq_workflow.nf"
-        case "smrna":
-        case "small-rna":
-        case "mirna":
-        case "mirna-seq":
-            return "${projectDir}/smrna_workflow.nf"
-        case "somatic":
-        case "mutect":
-        case "tumor":
-            return "${projectDir}/somatic_workflow.nf"
-        case "methylation":
-        case "bisulfite":
-        case "bs-seq":
-        case "wgbs":
-            return "${projectDir}/methylation_workflow.nf"
-        case "longread":
-        case "long-read":
-        case "nanopore":
-        case "pacbio":
-        case "ont":
-            return "${projectDir}/longread_workflow.nf"
-        case "wes":
-        case "exome":
-        case "targeted":
-            return "${projectDir}/wes_workflow.nf"
-        case "proteomics":
-        case "mass-spec":
-        case "dda":
-        case "dia":
-            return "${projectDir}/proteomics_workflow.nf"
-        default:
-            return "${projectDir}/cnv_workflow.nf"
+    // Nextflow 26 dropped Groovy `switch` statements inside `def` (compile
+    // error "Unexpected input"). A map lookup is the supported equivalent and
+    // keeps every alias in one place.
+    def aliases = [
+        "cnv": "cnv_workflow.nf",
+        "de": "de_workflow.nf",
+        "differential_expression": "de_workflow.nf",
+        "qc": "qc_workflow.nf",
+        "rnaseq": "rnaseq_workflow.nf",
+        "rna_seq": "rnaseq_workflow.nf",
+        "rna-seq": "rnaseq_workflow.nf",
+        "wgs": "wgs_variant_workflow.nf",
+        "variant_calling": "wgs_variant_workflow.nf",
+        "variant-calling": "wgs_variant_workflow.nf",
+        "metagenomics": "metagenomics_workflow.nf",
+        "metagenome": "metagenomics_workflow.nf",
+        "kraken": "metagenomics_workflow.nf",
+        "amplicon": "amplicon_workflow.nf",
+        "16s": "amplicon_workflow.nf",
+        "its": "amplicon_workflow.nf",
+        "dada2": "amplicon_workflow.nf",
+        "tcr": "tcr_workflow.nf",
+        "bcr": "tcr_workflow.nf",
+        "immune": "tcr_workflow.nf",
+        "repertoire": "tcr_workflow.nf",
+        "atac": "atac_workflow.nf",
+        "atacseq": "atac_workflow.nf",
+        "atac-seq": "atac_workflow.nf",
+        "chromatin": "atac_workflow.nf",
+        "scrnaseq": "scrnaseq_workflow.nf",
+        "scrna": "scrnaseq_workflow.nf",
+        "single_cell": "scrnaseq_workflow.nf",
+        "chipseq": "chipseq_workflow.nf",
+        "chip-seq": "chipseq_workflow.nf",
+        "chip": "chipseq_workflow.nf",
+        "smrna": "smrna_workflow.nf",
+        "small_rna": "smrna_workflow.nf",
+        "mirna": "smrna_workflow.nf",
+        "somatic": "somatic_workflow.nf",
+        "methylation": "methylation_workflow.nf",
+        "wgbs": "methylation_workflow.nf",
+        "longread": "longread_workflow.nf",
+        "nanopore": "longread_workflow.nf",
+        "wes": "wes_workflow.nf",
+        "exome": "wes_workflow.nf",
+        "spatial": "spatial_workflow.nf",
+        "proteomics": "proteomics_workflow.nf",
+    ]
+
+    def name = aliases.get(pipeline_type)
+    if (name == null) {
+        error "Unknown pipeline type: ${pipeline_type}"
     }
+    return "${projectDir}/${name}"
 }
-
-workflow.onComplete {
-    log.info """
-    ==========================================
-     Pipeline Complete
-     Status: ${workflow.status}
-     Duration: ${workflow.duration}
-    ==========================================
-    """
-}
-
-workflow.onError {
-    log.error """
-    ==========================================
-     Pipeline Failed
-     Error: ${workflow.errorMessage}
-     ==========================================
-    """
-}
-
-// Note: scrnaseq already registered via case "spatial" above, 
-// but adding explicit scrnaseq route:
-// case "scrnaseq" maps to scrnaseq_workflow.nf

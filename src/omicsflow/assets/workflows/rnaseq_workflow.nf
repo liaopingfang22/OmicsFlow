@@ -10,34 +10,16 @@ params.threads = 8
 params.method = "star_salmon"  // star_salmon, star_only, salmon_only
 params.singularity_cache = "/data/singularity"
 
-singularity {
-    enabled = true
-    autoMounts = true
-    cacheDir = params.singularity_cache
-}
-
-log.info """
-==========================================
- RNA-seq Analysis Pipeline
-==========================================
- Sample Sheet:   ${params.sample_sheet}
- FASTQ Dir:      ${params.fastq_dir}
- Reference:      ${params.reference}
- GTF:            ${params.gtf}
- Method:         ${params.method}
- Output Dir:     ${params.output_dir}
- Threads:        ${params.threads}
-==========================================
-"""
-
-include { FASTQC; MULTIQC } from "${projectDir}/../modules/quality_control/qc.nf"
-include { TRIM_ADAPTERS } from "${projectDir}/../modules/quality_control/qc.nf"
-include { STAR_INDEX; STAR_ALIGN } from "${projectDir}/../modules/read_alignment/star_alignment.nf"
-include { SALMON_INDEX; SALMON_QUANT; SALMON_MERGE } from "${projectDir}/../modules/rnaseq_quant/salmon_quant.nf"
-include { SAMTOOLS_INDEX_TUPLE; SAMTOOLS_STATS; SAMTOOLS_FLAGSTAT } from "${projectDir}/../modules/utils/samtools.nf"
-include { EDGER_ANALYSIS } from "${projectDir}/../modules/differential_expression/edger_analysis.nf"
+include { QC_FASTQC; QC_MULTIQC } from "../modules/quality_control/qc.nf"
+include { TRIM_ADAPTERS } from "../modules/quality_control/qc.nf"
+include { STAR_INDEX; STAR_ALIGN } from "../modules/read_alignment/star_alignment.nf"
+include { SALMON_INDEX; SALMON_QUANT; SALMON_MERGE } from "../modules/rnaseq_quant/salmon_quant.nf"
+include { SAMTOOLS_INDEX_TUPLE; SAMTOOLS_STATS; SAMTOOLS_FLAGSTAT } from "../modules/utils/samtools.nf"
+include { EDGER_ANALYSIS } from "../modules/differential_expression/edger_analysis.nf"
 
 workflow {
+    log.info "pipeline=${workflow.scriptName} out=${params.output_dir}"
+
     // Parse sample sheet: sample_name, read1, read2
     Channel
         .fromPath(params.sample_sheet)
@@ -49,7 +31,7 @@ workflow {
     samples_ch
         .map { sid, r1, r2 -> tuple(sid, [r1, r2]) }
         .set { fastq_ch }
-    FASTQC(fastq_ch)
+    QC_FASTQC(fastq_ch)
 
     // Trim adapters
     TRIM_ADAPTERS(fastq_ch)
@@ -83,16 +65,6 @@ workflow {
     }
 
     // Collect QC reports
-    MULTIQC(FASTQC.out.zip.collect())
+    QC_MULTIQC(QC_FASTQC.out.zip.collect())
 }
 
-workflow.onComplete {
-    log.info """
-    ==========================================
-     RNA-seq Pipeline Complete
-     Status: ${workflow.status}
-     Duration: ${workflow.duration}
-     Results: ${params.output_dir}
-    ==========================================
-    """
-}

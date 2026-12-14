@@ -10,22 +10,11 @@ params.output_dir = "./results"
 params.threads = 8
 params.singularity_cache = "/data/singularity"
 
-singularity { enabled = true; autoMounts = true; cacheDir = params.singularity_cache }
-
-log.info """==========================================
- Single-Cell RNA-seq Analysis Pipeline
-==========================================
- Sample Sheet: ${params.sample_sheet}
- Reference:    ${params.reference_genome}
- Doublet:      ${!params.skip_doublet}
- Annotation:   ${!params.skip_annotation}
- Trajectory:   ${!params.skip_trajectory}
-==========================================
-"""
-
-include { SCANPY_PREPROCESS; SCANPY_CLUSTER; SCANPY_MARKER_HEATMAP; DOUBLET_DETECTION; CELL_TYPE_ANNOTATION; TRAJECTORY_INFERENCE; MULTI_SAMPLE_INTEGRATION } from "${projectDir}/../modules/single_cell/scanpy_analysis.nf"
+include { SCANPY_PREPROCESS; SCANPY_CLUSTER; SCANPY_MARKER_HEATMAP; DOUBLET_DETECTION; CELL_TYPE_ANNOTATION; TRAJECTORY_INFERENCE; MULTI_SAMPLE_INTEGRATION } from "../modules/single_cell/scanpy_analysis.nf"
 
 workflow {
+    log.info "pipeline=${workflow.scriptName} out=${params.output_dir}"
+
     Channel.fromPath(params.sample_sheet).splitCsv(header: true, sep: '\t')
         .map { row -> tuple(row.sample_id, file(row.h5ad)) }
         .set { samples_ch }
@@ -56,4 +45,3 @@ workflow {
     }
 }
 
-workflow.onComplete { log.info "Pipeline complete: ${workflow.status}" }

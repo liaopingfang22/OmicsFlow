@@ -7,14 +7,12 @@ params.output_dir = "./results"
 params.threads = 8
 params.singularity_cache = "/data/singularity"
 
-singularity { enabled = true; autoMounts = true; cacheDir = params.singularity_cache }
-
-log.info """==========================================\n Long-Read Sequencing Pipeline\n==========================================\n Platform: ${params.platform}\n Output Dir: ${params.output_dir}\n==========================================\n"""
-
-include { MINIMAP2_ALIGN; MINIMAP2_HIFI; SNIFFLES_CALL; CLAIR3_CALL; MEDAKA_POLISH } from "${projectDir}/../modules/long_read/longread_analysis.nf"
-include { SAMTOOLS_INDEX_TUPLE } from "${projectDir}/../modules/utils/samtools.nf"
+include { MINIMAP2_ALIGN; MINIMAP2_HIFI; SNIFFLES_CALL; CLAIR3_CALL; MEDAKA_POLISH } from "../modules/long_read/longread_analysis.nf"
+include { SAMTOOLS_INDEX_TUPLE } from "../modules/utils/samtools.nf"
 
 workflow {
+    log.info "pipeline=${workflow.scriptName} out=${params.output_dir}"
+
     Channel.fromPath(params.sample_sheet).splitCsv(header: true, sep: '\t')
         .map { row -> tuple(row.sample_id, file(row.reads)) }
         .set { samples_ch }
@@ -35,4 +33,3 @@ workflow {
     CLAIR3_CALL(SAMTOOLS_INDEX_TUPLE.out.bam_bai, ref, ref_idx)
 }
 
-workflow.onComplete { log.info "Pipeline complete: ${workflow.status}" }

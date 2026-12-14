@@ -8,32 +8,15 @@ params.threads = 4
 params.target_bed = null
 params.singularity_image = "cnvkit.sif"
 
-singularity {
-    enabled = true
-    autoMounts = true
-    cacheDir = "${params.singularity_cache ?: '/data/singularity'}"
-}
 
-log.info """
-==========================================
- CNV Analysis Pipeline (Singularity)
-==========================================
- Input BAM:     ${params.input_bam}
- Sample Sheet:  ${params.sample_sheet}
- Reference:     ${params.reference}
- Output Dir:    ${params.output_dir}
- Threads:       ${params.threads}
- Singularity:   ${params.singularity_image}
-==========================================
-"""
-
-include { CNVKIT_TARGET } from "${projectDir}/../modules/cnv_analysis/cnvkit.nf"
-include { CNVKIT_REFERENCE } from "${projectDir}/../modules/cnv_analysis/cnvkit.nf"
-include { CNVKIT_ANALYSIS } from "${projectDir}/../modules/cnv_analysis/cnvkit.nf"
-include { CNVKIT_EXPORT } from "${projectDir}/../modules/cnv_analysis/cnvkit.nf"
+include { CNVKIT_TARGET } from "../modules/cnv_analysis/cnvkit.nf"
+include { CNVKIT_REFERENCE } from "../modules/cnv_analysis/cnvkit.nf"
+include { CNVKIT_ANALYSIS } from "../modules/cnv_analysis/cnvkit.nf"
+include { CNVKIT_EXPORT } from "../modules/cnv_analysis/cnvkit.nf"
 
 workflow {
-    main:
+    log.info "pipeline=${workflow.scriptName} out=${params.output_dir}"
+
         input_ch = channel.fromPath(params.input_bam)
         
         CNVKIT_TARGET(input_ch, params.target_bed)

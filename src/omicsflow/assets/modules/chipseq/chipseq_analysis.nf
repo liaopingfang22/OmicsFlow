@@ -14,7 +14,7 @@ process BOWTIE2_ALIGN {
     output: tuple val(sample), path("${sample}.sorted.bam"), emit: bam
     script:
     """
-    INDEX=\$(find . -name "*.bt2" | head -1 | sed 's/.\(1\|2\).bt2//')
+    INDEX=\$(find . -name "*.bt2" | head -1 | sed 's/[.]\\\\(1\\\\|2\\\\)[.]bt2//')
     bowtie2 --very-sensitive -x \${INDEX} -U ${reads} -p ${task.cpus} | samtools sort -@ ${task.cpus} -o ${sample}.sorted.bam -
     samtools index ${sample}.sorted.bam
     """
@@ -33,7 +33,7 @@ process MACS3_CALLPEAK {
 }
 
 process ANNOTATE_PEAKS {
-    tag "ANNOTATE on ${sample}"
+    tag "ANNOTATE_PEAKS"
     container "quay.io/biocontainers/bioconductor-chipseeker:1.38.0--r43hdfd78af_0"
     input: path(peaks); path(gtf)
     output: path "annotated_peaks.tsv", emit: annotated
@@ -53,10 +53,14 @@ process ANNOTATE_PEAKS {
 }
 
 process FIND_MOTIFS {
-    tag "MOTIFS on ${sample}"
+    tag "FIND_MOTIFS"
     container "quay.io/biocontainers/homer:4.11--pl5321h2e3e62a_3"
-    input: path(peaks); path(genome)
-    output: path "homer_motifs/", emit: motifs
+    input:
+    path(peaks)
+    path(genome)
+
+    output:
+    path "homer_motifs/", emit: motifs
     script:
     """
     mkdir -p homer_motifs

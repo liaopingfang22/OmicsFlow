@@ -9,24 +9,22 @@ params.output_dir = "./results"
 params.threads = 8
 params.singularity_cache = "/data/singularity"
 
-singularity { enabled = true; autoMounts = true; cacheDir = params.singularity_cache }
-
-log.info """==========================================\n WES Targeted Sequencing Pipeline\n==========================================\n Target BED: ${params.target_bed}\n Output Dir: ${params.output_dir}\n==========================================\n"""
-
-include { FASTQC; MULTIQC } from "${projectDir}/../modules/quality_control/qc.nf"
-include { BWA_INDEX; BWA_MEM_PAIRED } from "${projectDir}/../modules/read_alignment/bwa_alignment.nf"
-include { GATK_MARK_DUPLICATES; GATK_HAPLOTYPE_CALLER; GATK_GENOTYPE_GVCFS; GATK_VARIANT_FILTRATION } from "${projectDir}/../modules/variant_calling/gatk_haplotypecaller.nf"
-include { SAMTOOLS_INDEX_TUPLE; SAMTOOLS_STATS; SAMTOOLS_FLAGSTAT } from "${projectDir}/../modules/utils/samtools.nf"
-include { WES_COVERAGE } from "${projectDir}/../modules/wes/wes_analysis.nf"
+include { QC_FASTQC; QC_MULTIQC } from "../modules/quality_control/qc.nf"
+include { BWA_INDEX; BWA_MEM_PAIRED } from "../modules/read_alignment/bwa_alignment.nf"
+include { GATK_MARK_DUPLICATES; GATK_HAPLOTYPE_CALLER; GATK_GENOTYPE_GVCFS; GATK_VARIANT_FILTRATION } from "../modules/variant_calling/gatk_haplotypecaller.nf"
+include { SAMTOOLS_INDEX_TUPLE; SAMTOOLS_STATS; SAMTOOLS_FLAGSTAT } from "../modules/utils/samtools.nf"
+include { WES_COVERAGE } from "../modules/wes/wes_analysis.nf"
 
 workflow {
+    log.info "pipeline=${workflow.scriptName} out=${params.output_dir}"
+
     Channel.fromPath(params.sample_sheet).splitCsv(header: true, sep: '\t')
         .map { row -> tuple(row.sample_id, file(row.read1), file(row.read2)) }
         .set { samples_ch }
 
     samples_ch.map { s, r1, r2 -> tuple(s, [r1, r2]) }.set { fastq_ch }
-    FASTQC(fastq_ch)
-    MULTIQC(FASTQC.out.zip.collect())
+    QC_FASTQC(fastq_ch)
+    QC_MULTIQC(QC_FASTQC.out.zip.collect())
 
     ref = file(params.reference)
     BWA_INDEX(ref)
@@ -45,4 +43,3 @@ workflow {
     GATK_HAPLOTYPE_CALLER(SAMTOOLS_INDEX_TUPLE.out.bam_bai, ref, ref_idx, ref_dict, dbsnp_file, dbsnp_idx)
 }
 
-workflow.onComplete { log.info "Pipeline complete: ${workflow.status}" }

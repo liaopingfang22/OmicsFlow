@@ -6,13 +6,11 @@ params.output_dir = "./results"
 params.threads = 8
 params.singularity_cache = "/data/singularity"
 
-singularity { enabled = true; autoMounts = true; cacheDir = params.singularity_cache }
-
-log.info """==========================================\n Methylation Analysis Pipeline\n==========================================\n Genome Dir: ${params.genome_dir}\n Output Dir: ${params.output_dir}\n==========================================\n"""
-
-include { BISMARK_ALIGN; BISMARK_DEDUPLICATE; BISMARK_METHYLATION; METHYLKIT_DMR } from "${projectDir}/../modules/methylation/methylation_analysis.nf"
+include { BISMARK_ALIGN; BISMARK_DEDUPLICATE; BISMARK_METHYLATION; METHYLKIT_DMR } from "../modules/methylation/methylation_analysis.nf"
 
 workflow {
+    log.info "pipeline=${workflow.scriptName} out=${params.output_dir}"
+
     Channel.fromPath(params.sample_sheet).splitCsv(header: true, sep: '\t')
         .map { row -> tuple(row.sample_id, file(row.read1), file(row.read2)) }
         .set { samples_ch }
@@ -23,4 +21,3 @@ workflow {
     METHYLKIT_DMR(BISMARK_METHYLATION.out.cpg.map { s, c -> c }.collect(), file("NO_FILE"))
 }
 
-workflow.onComplete { log.info "Pipeline complete: ${workflow.status}" }

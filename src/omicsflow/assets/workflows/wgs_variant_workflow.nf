@@ -9,32 +9,15 @@ params.threads = 8
 params.caller = "gatk"  // gatk, bcftools
 params.singularity_cache = "/data/singularity"
 
-singularity {
-    enabled = true
-    autoMounts = true
-    cacheDir = params.singularity_cache
-}
-
-log.info """
-==========================================
- WGS Variant Calling Pipeline
-==========================================
- Sample Sheet:   ${params.sample_sheet}
- Reference:      ${params.reference}
- dbSNP:          ${params.dbsnp}
- Caller:         ${params.caller}
- Output Dir:     ${params.output_dir}
- Threads:        ${params.threads}
-==========================================
-"""
-
-include { FASTQC; MULTIQC } from "${projectDir}/../modules/quality_control/qc.nf"
-include { TRIM_ADAPTERS } from "${projectDir}/../modules/quality_control/qc.nf"
-include { BWA_INDEX; BWA_MEM_PAIRED } from "${projectDir}/../modules/read_alignment/bwa_alignment.nf"
-include { SAMTOOLS_INDEX_TUPLE; SAMTOOLS_STATS; SAMTOOLS_FLAGSTAT } from "${projectDir}/../modules/utils/samtools.nf"
-include { GATK_MARK_DUPLICATES; GATK_HAPLOTYPE_CALLER; GATK_GENOTYPE_GVCFS; GATK_VARIANT_FILTRATION } from "${projectDir}/../modules/variant_calling/gatk_haplotypecaller.nf"
+include { QC_FASTQC; QC_MULTIQC } from "../modules/quality_control/qc.nf"
+include { TRIM_ADAPTERS } from "../modules/quality_control/qc.nf"
+include { BWA_INDEX; BWA_MEM_PAIRED } from "../modules/read_alignment/bwa_alignment.nf"
+include { SAMTOOLS_INDEX_TUPLE; SAMTOOLS_STATS; SAMTOOLS_FLAGSTAT } from "../modules/utils/samtools.nf"
+include { GATK_MARK_DUPLICATES; GATK_HAPLOTYPE_CALLER; GATK_GENOTYPE_GVCFS; GATK_VARIANT_FILTRATION } from "../modules/variant_calling/gatk_haplotypecaller.nf"
 
 workflow {
+    log.info "pipeline=${workflow.scriptName} out=${params.output_dir}"
+
     // Parse sample sheet
     Channel
         .fromPath(params.sample_sheet)
@@ -46,8 +29,8 @@ workflow {
     samples_ch
         .map { sid, r1, r2 -> tuple(sid, [r1, r2]) }
         .set { fastq_ch }
-    FASTQC(fastq_ch)
-    MULTIQC(FASTQC.out.zip.collect())
+    QC_FASTQC(fastq_ch)
+    QC_MULTIQC(QC_FASTQC.out.zip.collect())
 
     // Trim adapters
     TRIM_ADAPTERS(fastq_ch)
@@ -98,13 +81,3 @@ workflow {
     )
 }
 
-workflow.onComplete {
-    log.info """
-    ==========================================
-     WGS Variant Calling Pipeline Complete
-     Status: ${workflow.status}
-     Duration: ${workflow.duration}
-     Results: ${params.output_dir}
-    ==========================================
-    """
-}

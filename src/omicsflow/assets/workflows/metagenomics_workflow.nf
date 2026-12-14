@@ -7,28 +7,12 @@ params.threads = 8
 params.skip_bracken = false
 params.singularity_cache = "/data/singularity"
 
-singularity {
-    enabled = true
-    autoMounts = true
-    cacheDir = params.singularity_cache
-}
-
-log.info """
-==========================================
- Metagenomics Classification Pipeline
-==========================================
- Sample Sheet:   ${params.sample_sheet}
- Kraken2 DB:     ${params.kraken2_db}
- Output Dir:     ${params.output_dir}
- Threads:        ${params.threads}
- Skip Bracken:   ${params.skip_bracken}
-==========================================
-"""
-
-include { FASTQC; MULTIQC } from "${projectDir}/../modules/quality_control/qc.nf"
-include { KRAKEN2_CLASSIFY_PAIRED; KRAKEN2_MERGE_REPORTS; BRACKEN_ESTIMATE } from "${projectDir}/../modules/metagenomics/kraken2_classify.nf"
+include { QC_FASTQC; QC_MULTIQC } from "../modules/quality_control/qc.nf"
+include { KRAKEN2_CLASSIFY_PAIRED; KRAKEN2_MERGE_REPORTS; BRACKEN_ESTIMATE } from "../modules/metagenomics/kraken2_classify.nf"
 
 workflow {
+    log.info "pipeline=${workflow.scriptName} out=${params.output_dir}"
+
     // Parse sample sheet
     Channel
         .fromPath(params.sample_sheet)
@@ -40,8 +24,8 @@ workflow {
     samples_ch
         .map { sid, r1, r2 -> tuple(sid, [r1, r2]) }
         .set { fastq_ch }
-    FASTQC(fastq_ch)
-    MULTIQC(FASTQC.out.zip.collect())
+    QC_FASTQC(fastq_ch)
+    QC_MULTIQC(QC_FASTQC.out.zip.collect())
 
     // Kraken2 classification
     kraken2_db = file(params.kraken2_db)
@@ -56,13 +40,3 @@ workflow {
     }
 }
 
-workflow.onComplete {
-    log.info """
-    ==========================================
-     Metagenomics Pipeline Complete
-     Status: ${workflow.status}
-     Duration: ${workflow.duration}
-     Results: ${params.output_dir}
-    ==========================================
-    """
-}
