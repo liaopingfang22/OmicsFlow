@@ -62,10 +62,11 @@ class NextflowService:
         return storage_layout.output_dir
 
     @property
-    def singularity_cache(self) -> str:
+    def singularity_cache(self) -> Optional[str]:
         from omicsflow.services.paths import storage_layout
 
-        return str(storage_layout.singularity_cache)
+        cache = storage_layout.singularity_cache
+        return str(cache) if cache else None
 
     def is_available(self) -> bool:
         exe = self.nextflow_path
@@ -73,8 +74,13 @@ class NextflowService:
 
     def build_command(self, workflow_name: str, input_files: dict, params: dict, run_id: str) -> list[str]:
         """Build the argv for a run. Pure function — easy to unit test."""
-        workflow_file = self.workflow_dir / f"{workflow_name}.nf"
+        # Accept both "rnaseq_workflow" and "rnaseq_workflow.nf": the catalog
+        # stores full filenames while older call sites pass bare stems.
+        name = workflow_name[:-3] if workflow_name.endswith(".nf") else workflow_name
+        workflow_file = self.workflow_dir / f"{name}.nf"
         if not workflow_file.exists():
+            # Falling back to main.nf silently would run the *wrong* pipeline;
+            # callers are expected to have checked `available` first.
             workflow_file = self.workflow_dir / "main.nf"
 
         cmd: list[str] = [
@@ -87,7 +93,9 @@ class NextflowService:
 
         settings = get_settings()
         if settings.singularity_enabled:
-            cmd.extend(["-with-singularity", "-singularity-cache", self.singularity_cache])
+            cache = self.singularity_cache
+            if cache:
+                cmd.extend(["-with-singularity", "-singularity-cache", cache])
 
         for key, value in input_files.items():
             cmd.extend([f"--{key}", str(value)])

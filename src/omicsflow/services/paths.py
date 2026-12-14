@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Optional
 
 from omicsflow import paths as _paths
 
@@ -64,6 +65,17 @@ class StorageLayout:
     @property
     def modules_dir(self) -> Path:
         return _paths.modules_dir()
+
+    @property
+    def singularity_cache(self) -> Optional[Path]:
+        """Container image cache, or ``None`` when the operator has not set one.
+
+        Returning ``None`` rather than a guessed path matters: the caller must
+        decide whether to pass ``-singularity-cache`` at all, and inventing
+        ``/data/singularity`` would make Nextflow fail on a host that does not
+        have that directory.
+        """
+        return _paths.singularity_cache()
 
     def ensure(self) -> list[Path]:
         return _paths.ensure_runtime_dirs()

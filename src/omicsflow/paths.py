@@ -86,8 +86,14 @@ def cache_dir() -> Path:
 
 
 def assets_dir() -> Path:
-    """Root for anything fetched after install (currently: skills)."""
-    return home() / "assets"
+    """The installed package's own ``assets`` directory.
+
+    Bundled specification data — workflows, modules, contracts — is part of the
+    package and must be read from ``site-packages`` no matter where ``HOME``
+    points.  Fetched, relocatable content (the skill corpus) lives under
+    :func:`home` instead and is reached via :func:`skills_dir`.
+    """
+    return Path(__file__).resolve().parent / "assets"
 
 
 def skills_dir() -> Path:
@@ -106,7 +112,7 @@ def skills_dir() -> Path:
     if override:
         return Path(override).expanduser().resolve()
 
-    fetched = assets_dir() / "skills"
+    fetched = home() / "assets" / "skills"
     if fetched.is_dir() and any(fetched.glob("*.md")):
         return fetched
 
@@ -119,6 +125,23 @@ def skills_dir() -> Path:
         return source_checkout
 
     return fetched
+
+
+def singularity_cache() -> Optional[Path]:
+    """Container image cache directory, or ``None`` if the operator set none.
+
+    Apptainer/Singularity images are large and usually live on a shared
+    filesystem, so the platform must not invent a location: a wrong guess turns
+    into a confusing pull failure. ``None`` means "let Nextflow use its default
+    or fail with its own message".
+    """
+    env = os.environ.get("OMICSFLOW_SINGULARITY_CACHE")
+    if env:
+        return Path(env).expanduser().resolve()
+    from omicsflow.config import get_settings
+
+    configured = getattr(get_settings(), "singularity_cache", "") or ""
+    return Path(configured).expanduser() if configured else None
 
 
 def workflows_dir() -> Path:

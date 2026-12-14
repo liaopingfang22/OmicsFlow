@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "omicsflow/proteomics.params.schema.json",
+  "title": "OmicsFlow proteomics pipeline parameters",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "#/$defs/input_output_options"
+    },
+    {
+      "$ref": "#/$defs/resource_options"
+    },
+    {
+      "$ref": "#/$defs/analysis_options"
+    }
+  ],
+  "$defs": {
+    "input_output_options": {
+      "title": "Input/output options",
+      "type": "object",
+      "fa_icon": "fas fa-terminal",
+      "description": "Where the pipeline finds its inputs and writes results.",
+      "required": [
+        "sample_sheet"
+      ],
+      "properties": {
+        "sample_sheet": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "errorMessage": "'sample_sheet' must be provided (Sample sheet)",
+          "help_text": "Sample sheet"
+        }
+      }
+    },
+    "resource_options": {
+      "title": "Resource options",
+      "type": "object",
+      "fa_icon": "fas fa-microchip",
+      "description": "Compute resources. Defaults suit a single workstation.",
+      "properties": {
+        "threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128,
+          "default": 8
+        }
+      }
+    },
+    "analysis_options": {
+      "title": "Analysis options",
+      "type": "object",
+      "fa_icon": "fas fa-sliders-h",
+      "description": "Assay-specific switches and thresholds.",
+      "required": [
+        "fasta",
+        "mq_params"
+      ],
+      "properties": {
+        "fasta": {
+          "type": "string",
+          "errorMessage": "'fasta' must be provided (Fasta)",
+          "help_text": "Fasta"
+        },
+        "mq_params": {
+          "type": "string",
+          "errorMessage": "'mq_params' must be provided (Mq params)",
+          "help_text": "Mq params"
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "star_salmon",
+            "star_only",
+            "salmon_only"
+          ],
+          "default": "dda",
+          "help_text": "Method"
+        }
+      }
+    }
+  },
+  "validate_params": true
+}

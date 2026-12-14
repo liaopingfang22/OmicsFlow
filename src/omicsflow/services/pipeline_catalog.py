@@ -46,6 +46,7 @@ def resolve(assay: str) -> Optional[dict]:
         return None
     base = _workflow_dir()
     target = base / entry["workflow"]
+    contract = _contract_summary(assay)
     return {
         "assay": assay,
         "label": entry["label"],
@@ -53,7 +54,33 @@ def resolve(assay: str) -> Optional[dict]:
         "tools": entry["tools"],
         "available": target.exists(),
         "resolved_path": str(target),
+        "contract": contract,
     }
+
+
+def _contract_summary(assay: str) -> dict:
+    """Describe the input contract, or say plainly that there isn't one.
+
+    ``has_contract: false`` is reported rather than omitted so a caller can
+    tell "no schema declared" apart from "schema declared and satisfied".
+    """
+    try:
+        from omicsflow.contracts import PipelineContract
+
+        contract = PipelineContract.load(assay)
+    except Exception as exc:  # an unreadable contract must not hide the pipeline
+        return {"has_contract": False, "error": str(exc)}
+
+    if not contract.has_any_schema:
+        return {"has_contract": False}
+    return {
+        "has_contract": True,
+        "required_params": contract.required_params(),
+        "param_count": len(contract.param_properties()),
+        "has_input_schema": bool(contract.input_schema),
+        "source": contract.source,
+    }
+
 
 
 def list_pipelines() -> dict:

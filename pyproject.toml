@@ -85,6 +85,7 @@ omicsflow = [
     "assets/workflows/*.nf",
     "assets/modules/**/*.nf",
     "assets/config/*.nf",
+    "assets/contracts/*.json",
     "web/**/*",
 ]
 

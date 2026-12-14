@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "omicsflow/somatic.params.schema.json",
+  "title": "OmicsFlow somatic pipeline parameters",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "#/$defs/input_output_options"
+    },
+    {
+      "$ref": "#/$defs/resource_options"
+    },
+    {
+      "$ref": "#/$defs/analysis_options"
+    }
+  ],
+  "$defs": {
+    "input_output_options": {
+      "title": "Input/output options",
+      "type": "object",
+      "fa_icon": "fas fa-terminal",
+      "description": "Where the pipeline finds its inputs and writes results.",
+      "required": [
+        "sample_sheet",
+        "reference",
+        "dbsnp"
+      ],
+      "properties": {
+        "sample_sheet": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "errorMessage": "'sample_sheet' must be provided (Sample sheet)",
+          "help_text": "Sample sheet"
+        },
+        "reference": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "errorMessage": "'reference' must be provided (Reference)",
+          "help_text": "Reference"
+        },
+        "dbsnp": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "errorMessage": "'dbsnp' must be provided (Dbsnp)",
+          "help_text": "Dbsnp"
+        }
+      }
+    },
+    "resource_options": {
+      "title": "Resource options",
+      "type": "object",
+      "fa_icon": "fas fa-microchip",
+      "description": "Compute resources. Defaults suit a single workstation.",
+      "properties": {
+        "threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128,
+          "default": 8
+        }
+      }
+    },
+    "analysis_options": {
+      "title": "Analysis options",
+      "type": "object",
+      "fa_icon": "fas fa-sliders-h",
+      "description": "Assay-specific switches and thresholds.",
+      "required": [
+        "pon"
+      ],
+      "properties": {
+        "pon": {
+          "type": "string",
+          "errorMessage": "'pon' must be provided (Pon)",
+          "help_text": "Pon"
+        }
+      }
+    }
+  },
+  "validate_params": true
+}

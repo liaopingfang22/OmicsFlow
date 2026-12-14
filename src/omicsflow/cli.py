@@ -442,12 +442,236 @@ def cmd_pipeline(args) -> int:
         print(json.dumps(entry, indent=2))
         return 0
 
+    if args.pipeline_action == "validate":
+        return _cmd_validate(args)
+
     raise SystemExit("unknown pipeline action")
+
+
+def _cmd_validate(args) -> int:
+    """Validate a run's parameters and sample sheet against its contract.
+
+    This is the gate that turns "the .nf file exists" into "these specific
+    inputs are acceptable".  Exit code is 0 only for a genuine pass: an assay
+    with no contract reports ``unvalidated`` and exits 3, because a missing
+    schema is not evidence that the inputs are good.
+    """
+    from omicsflow.contracts import ContractError, PipelineContract, read_sample_sheet
+
+    try:
+        contract = PipelineContract.load(args.assay)
+    except ContractError as exc:
+        print(f"contract error: {exc}", file=sys.stderr)
+        return 2
+
+    params: dict = {}
+    if args.params:
+        try:
+            params = json.loads(Path(args.params).read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"could not read params JSON: {exc}", file=sys.stderr)
+            return 2
+
+    # CLI overrides win; this mirrors how `omicsflow run` will assemble params.
+    for item in args.set or []:
+        if "=" not in item:
+            print(f"--set expects key=value, got {item!r}", file=sys.stderr)
+            return 2
+        key, _, raw = item.partition("=")
+        params[key.strip()] = _coerce(raw.strip())
+
+    rows = None
+    if args.sample_sheet:
+        try:
+            rows = read_sample_sheet(args.sample_sheet)
+        except ContractError as exc:
+            print(f"sample sheet error: {exc}", file=sys.stderr)
+            return 2
+        # The sample sheet *is* the value of the ``sample_sheet`` parameter, so
+        # validating the file without telling the contract where it came from
+        # would then report that parameter as missing. Fill it in unless the
+        # caller overrode it explicitly.
+        params.setdefault("sample_sheet", args.sample_sheet)
+
+    result = contract.validate_all(params, rows)
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        status = result["status"]
+        if status == "valid":
+            print(f"PASS  {args.assay}: {len(params)} parameter(s) accepted"
+                  + (f", {len(rows)} sample(s)" if rows is not None else ""))
+        elif status == "invalid":
+            print(f"FAIL  {args.assay}: {len(result['problems'])} problem(s)")
+            for p in result["problems"]:
+                print(f"  x {p['location']}: {p['message']}")
+        else:
+            print(f"UNVALIDATED  {args.assay}: no contract for this assay")
+            for w in result.get("warnings", []):
+                print(f"  ! {w}")
+            print(f"  add {args.assay}.params.schema.json under "
+                  f"<assets>/contracts to enable checking")
+
+    return {"valid": 0, "invalid": 1}.get(result["status"], 3)
+
+
+def _coerce(raw: str):
+    """Interpret a CLI ``--set`` value the way the schema's types expect."""
+    lowered = raw.lower()
+    if lowered in ("true", "false"):
+        return lowered == "true"
+    if lowered in ("null", "none"):
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        return float(raw)
+    except ValueError:
+        return raw
+
 
 
 # --------------------------------------------------------------------------
 # parser
 # --------------------------------------------------------------------------
+
+
+def cmd_run(args) -> int:
+    """Run an assay, refusing to start when the contract is not satisfied.
+
+    This is the only path that launches Nextflow, and it is deliberately
+    ordered: resolve -> validate -> (only then) launch. Starting a cluster job
+    that will die an hour later on a missing reference genome is the specific
+    waste this gate exists to prevent.
+    """
+    import asyncio
+
+    from omicsflow.contracts import ContractError, PipelineContract, read_sample_sheet
+    from omicsflow.manifest import RunManifest
+    from omicsflow.services.nextflow import NextflowService
+    from omicsflow.services.pipeline_catalog import resolve
+
+    entry = resolve(args.assay)
+    if not entry:
+        print(f"unknown assay: {args.assay}", file=sys.stderr)
+        return 2
+    if not entry["available"]:
+        print(
+            f"assay {args.assay!r} is declared but {entry['workflow']} is missing;\n"
+            f"refusing to start (looked in {entry['resolved_path']})",
+            file=sys.stderr,
+        )
+        return 2
+
+    service = NextflowService()
+    if not args.dry_run and not service.is_available():
+        # Only a real launch needs the executable. A dry run must work on a
+        # machine without Nextflow, otherwise the contract gate cannot be
+        # exercised where it is most useful — during planning.
+        print(
+            "nextflow not found; install Nextflow or set OMICSFLOW_NEXTFLOW_PATH",
+            file=sys.stderr,
+        )
+        return 2
+
+    # ---------------------------------------------------------- parameters
+    params: dict = {}
+    if args.params:
+        try:
+            params = json.loads(Path(args.params).read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"could not read params JSON: {exc}", file=sys.stderr)
+            return 2
+    for item in args.set or []:
+        if "=" not in item:
+            print(f"--set expects key=value, got {item!r}", file=sys.stderr)
+            return 2
+        key, _, raw = item.partition("=")
+        params[key.strip()] = _coerce(raw.strip())
+
+    rows = None
+    if args.sample_sheet:
+        try:
+            rows = read_sample_sheet(args.sample_sheet)
+        except ContractError as exc:
+            print(f"sample sheet error: {exc}", file=sys.stderr)
+            return 2
+        params.setdefault("sample_sheet", args.sample_sheet)
+
+    # ------------------------------------------------------------ contract
+    try:
+        contract = PipelineContract.load(args.assay)
+    except ContractError as exc:
+        print(f"contract error: {exc}", file=sys.stderr)
+        return 2
+
+    verdict = contract.validate_all(params, rows)
+    if verdict["status"] == "invalid":
+        print(f"refusing to start: {len(verdict['problems'])} contract problem(s)", file=sys.stderr)
+        for problem in verdict["problems"]:
+            print(f"  x {problem['location']}: {problem['message']}", file=sys.stderr)
+        return 1
+    if verdict["status"] == "unvalidated":
+        for warning in verdict.get("warnings", []):
+            print(f"warning: {warning}", file=sys.stderr)
+        if not args.force:
+            print(
+                "refusing to start without a contract; pass --force to run anyway "
+                "(the manifest will record that inputs were not validated)",
+                file=sys.stderr,
+            )
+            return 3
+
+    defaults = contract.defaults()
+    for key, value in defaults.items():
+        params.setdefault(key, value)
+
+    # -------------------------------------------------------------- launch
+    run_id = args.run_id or _new_run_id(args.assay)
+    manifest = RunManifest(run_id, args.assay, pipeline_version=entry.get("workflow"))
+    manifest.set_params(params)
+    manifest.set_contract(verdict)
+    if rows is not None:
+        manifest.note(f"sample sheet contained {len(rows)} sample(s)")
+    for slot, value in params.items():
+        if isinstance(value, str) and Path(value).expanduser().exists():
+            manifest.add_input(slot, value)
+
+    for tool in ("nextflow", "java", "singularity", "docker", "samtools"):
+        manifest.add_tool(tool)
+
+    output_dir = Path(args.outdir).expanduser() if args.outdir else service.output_dir
+
+    print(f"run {run_id}: {args.assay}")
+    if args.dry_run:
+        argv = service.build_command(entry["workflow"], {}, params, run_id)
+        manifest.set_command(argv)
+        manifest.note("dry run; Nextflow was not invoked")
+        manifest.finish("planned")
+        path = manifest.write(output_dir / run_id)
+        print(f"planned command: {manifest.data['command']}")
+        print(f"manifest: {path}")
+        return 0
+
+    manifest.set_command(service.build_command(entry["workflow"], {}, params, run_id))
+    result = asyncio.run(service.run_workflow(entry["workflow"], {}, params, run_id))
+
+    status = "completed" if result.get("status") == "completed" else "failed"
+    manifest.finish(status)
+    path = manifest.write(output_dir / run_id)
+    print(f"status: {status}")
+    print(f"manifest: {path}")
+    return 0 if status == "completed" else 1
+
+
+def _new_run_id(assay: str) -> str:
+    from datetime import datetime, timezone
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{assay}-{stamp}"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -507,7 +731,29 @@ def build_parser() -> argparse.ArgumentParser:
     pipe_sub.add_parser("list")
     p_show = pipe_sub.add_parser("show")
     p_show.add_argument("assay")
+    p_val = pipe_sub.add_parser(
+        "validate", help="check parameters and a sample sheet against the contract"
+    )
+    p_val.add_argument("assay")
+    p_val.add_argument("--params", default=None, help="JSON file with run parameters")
+    p_val.add_argument("--sample-sheet", default=None, help="CSV/TSV sample sheet")
+    p_val.add_argument("--set", action="append", metavar="KEY=VALUE",
+                       help="override one parameter (repeatable)")
+    p_val.add_argument("--json", action="store_true", help="machine-readable output")
     p_pipe.set_defaults(func=cmd_pipeline)
+
+    p_run = sub.add_parser("run", help="run an assay (validates the contract first)")
+    p_run.add_argument("assay")
+    p_run.add_argument("--params", default=None, help="JSON file with run parameters")
+    p_run.add_argument("--sample-sheet", default=None, help="CSV/TSV sample sheet")
+    p_run.add_argument("--set", action="append", metavar="KEY=VALUE")
+    p_run.add_argument("--outdir", default=None)
+    p_run.add_argument("--run-id", default=None)
+    p_run.add_argument("--dry-run", action="store_true",
+                       help="validate and write the manifest without invoking Nextflow")
+    p_run.add_argument("--force", action="store_true",
+                       help="run even when no contract exists for the assay")
+    p_run.set_defaults(func=cmd_run)
 
     return parser
 

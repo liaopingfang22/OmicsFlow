@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "omicsflow/amplicon.params.schema.json",
+  "title": "OmicsFlow amplicon pipeline parameters",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "#/$defs/input_output_options"
+    },
+    {
+      "$ref": "#/$defs/resource_options"
+    },
+    {
+      "$ref": "#/$defs/analysis_options"
+    }
+  ],
+  "$defs": {
+    "input_output_options": {
+      "title": "Input/output options",
+      "type": "object",
+      "fa_icon": "fas fa-terminal",
+      "description": "Where the pipeline finds its inputs and writes results.",
+      "required": [
+        "sample_sheet",
+        "silva_ref",
+        "metadata"
+      ],
+      "properties": {
+        "sample_sheet": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "errorMessage": "'sample_sheet' must be provided (Sample sheet)",
+          "help_text": "Sample sheet"
+        },
+        "silva_ref": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "errorMessage": "'silva_ref' must be provided (Silva ref)",
+          "help_text": "Silva ref"
+        },
+        "metadata": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "errorMessage": "'metadata' must be provided (Metadata)",
+          "help_text": "Metadata"
+        }
+      }
+    },
+    "resource_options": {
+      "title": "Resource options",
+      "type": "object",
+      "fa_icon": "fas fa-microchip",
+      "description": "Compute resources. Defaults suit a single workstation.",
+      "properties": {
+        "threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128,
+          "default": 8
+        }
+      }
+    },
+    "analysis_options": {
+      "title": "Analysis options",
+      "type": "object",
+      "fa_icon": "fas fa-sliders-h",
+      "description": "Assay-specific switches and thresholds.",
+      "required": [],
+      "properties": {
+        "skip_diversity": {
+          "type": "boolean",
+          "default": false,
+          "help_text": "Skip diversity"
+        }
+      }
+    }
+  },
+  "validate_params": true
+}

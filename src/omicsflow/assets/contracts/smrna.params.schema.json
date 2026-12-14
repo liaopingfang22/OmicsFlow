@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "omicsflow/smrna.params.schema.json",
+  "title": "OmicsFlow smrna pipeline parameters",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "#/$defs/input_output_options"
+    },
+    {
+      "$ref": "#/$defs/resource_options"
+    },
+    {
+      "$ref": "#/$defs/analysis_options"
+    }
+  ],
+  "$defs": {
+    "input_output_options": {
+      "title": "Input/output options",
+      "type": "object",
+      "fa_icon": "fas fa-terminal",
+      "description": "Where the pipeline finds its inputs and writes results.",
+      "required": [
+        "sample_sheet",
+        "genome",
+        "mirna_ref"
+      ],
+      "properties": {
+        "sample_sheet": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "errorMessage": "'sample_sheet' must be provided (Sample sheet)",
+          "help_text": "Sample sheet"
+        },
+        "genome": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "errorMessage": "'genome' must be provided (Genome)",
+          "help_text": "Genome"
+        },
+        "mirna_ref": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "errorMessage": "'mirna_ref' must be provided (Mirna ref)",
+          "help_text": "Mirna ref"
+        }
+      }
+    },
+    "resource_options": {
+      "title": "Resource options",
+      "type": "object",
+      "fa_icon": "fas fa-microchip",
+      "description": "Compute resources. Defaults suit a single workstation.",
+      "properties": {
+        "threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128,
+          "default": 8
+        }
+      }
+    },
+    "analysis_options": {
+      "title": "Analysis options",
+      "type": "object",
+      "fa_icon": "fas fa-sliders-h",
+      "description": "Assay-specific switches and thresholds.",
+      "required": [
+        "mature"
+      ],
+      "properties": {
+        "mature": {
+          "type": "string",
+          "errorMessage": "'mature' must be provided (Mature)",
+          "help_text": "Mature"
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "star_salmon",
+            "star_only",
+            "salmon_only"
+          ],
+          "default": "mirge3",
+          "help_text": "Method"
+        }
+      }
+    }
+  },
+  "validate_params": true
+}

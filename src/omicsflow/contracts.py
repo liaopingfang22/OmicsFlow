@@ -1,0 +1,395 @@
+"""Pipeline contracts: validate inputs and parameters *before* a run starts.
+
+Why this exists
+---------------
+``pipeline_catalog`` could only answer "does the ``.nf`` file exist". It said
+nothing about which inputs a pipeline needs or which parameter values are
+legal, so a run started with a missing reference genome would fail 40 minutes
+later inside Nextflow, having already consumed the cluster.
+
+The contract format here is deliberately **not invented**: it follows
+nf-core's published conventions, so the same files would be meaningful to
+nf-core tooling and to anyone who has used nf-core.
+
+* Input sample sheets are validated with a JSON Schema in the same style as
+  nf-core's ``assets/schema_input.json`` (draft 2020-12, ``format:
+  "file-path"``, ``exists``, ``pattern``, ``errorMessage``, ``meta`` for
+  sample-sheet column mapping).
+* Parameters are described in the same shape as nf-core's
+  ``nextflow_schema.json``: groups under ``$defs`` composed via ``allOf``,
+  each parameter carrying ``type``, ``default``, ``enum``, ``minimum`` /
+  ``maximum``, ``pattern``, ``help_text`` and ``errorMessage``. nf-core sets
+  ``validate_params: true`` by default; we do the same — a run refuses to
+  start on an invalid parameter rather than coercing it.
+
+Validation is implemented locally (a small subset of JSON Schema) so the
+installed package does not take a hard runtime dependency on ``jsonschema``.
+If ``jsonschema`` *is* installed, it is used for a stricter cross-check and
+any disagreement is reported, because two independent opinions on an invalid
+input are worth more than one.
+
+Degradation contract
+--------------------
+``validate()`` never claims success it did not verify. When no schema exists
+for an assay the result carries ``status="unvalidated"`` and an explicit
+warning — it does **not** silently pass.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any, Optional
+
+# ---------------------------------------------------------------- exceptions
+
+
+class ContractError(Exception):
+    """A contract could not be loaded or is internally inconsistent."""
+
+
+class ValidationFailed(Exception):
+    """Inputs failed validation; carries the individual problems."""
+
+    def __init__(self, problems: list[dict]) -> None:
+        self.problems = problems
+        detail = "; ".join(p["message"] for p in problems[:5])
+        super().__init__(f"{len(problems)} validation problem(s): {detail}")
+
+
+# ------------------------------------------------------------ type checking
+
+_JSON_TYPES = {
+    "string": lambda v: isinstance(v, str),
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "boolean": lambda v: isinstance(v, bool),
+    "array": lambda v: isinstance(v, list),
+    "object": lambda v: isinstance(v, dict),
+    "null": lambda v: v is None,
+}
+
+
+def _type_ok(value: Any, spec: Any) -> bool:
+    """Check ``value`` against a ``type`` that may be a string or a list."""
+    types = spec if isinstance(spec, list) else [spec]
+    for t in types:
+        check = _JSON_TYPES.get(t)
+        if check and check(value):
+            return True
+    return False
+
+
+def _problem(location: str, message: str, value: Any = None) -> dict:
+    out = {"location": location, "message": message}
+    if value is not None:
+        rendered = repr(value)
+        out["value"] = rendered if len(rendered) <= 80 else rendered[:77] + "..."
+    return out
+
+
+# --------------------------------------------------------------- validators
+
+
+def _validate_value(value: Any, schema: dict, location: str, problems: list) -> None:
+    """Validate one value against a JSON-Schema-style subschema."""
+    error_message = schema.get("errorMessage")
+
+    if "type" in schema and not _type_ok(value, schema["type"]):
+        problems.append(
+            _problem(
+                location,
+                error_message or f"expected type {schema['type']}, got {type(value).__name__}",
+                value,
+            )
+        )
+        return  # further checks would be meaningless
+
+    if "enum" in schema and value not in schema["enum"]:
+        problems.append(
+            _problem(
+                location,
+                error_message or f"must be one of {schema['enum']}",
+                value,
+            )
+        )
+
+    if isinstance(value, str):
+        if "pattern" in schema:
+            try:
+                if not re.search(schema["pattern"], value):
+                    problems.append(
+                        _problem(location, error_message or f"does not match {schema['pattern']!r}", value)
+                    )
+            except re.error as exc:  # a broken pattern is the schema's fault
+                problems.append(
+                    _problem(location, f"invalid 'pattern' in schema: {exc}")
+                )
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            problems.append(
+                _problem(location, error_message or f"shorter than {schema['minLength']}", value)
+            )
+        if schema.get("format") == "file-path" and schema.get("exists") is True:
+            # "exists: true" is meaningful only for a real path; we skip a bare
+            # filename with no directory because it may be resolved by Nextflow.
+            candidate = Path(value).expanduser()
+            if not candidate.is_absolute() and len(candidate.parts) == 1:
+                pass
+            elif not candidate.exists():
+                # Report the actual defect. The declared ``errorMessage`` here
+                # is the "is missing" wording from the required check, which
+                # would wrongly claim the parameter was absent when it was
+                # supplied but points nowhere.
+                problems.append(
+                    _problem(location, f"path does not exist: {value}", value)
+                )
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            problems.append(
+                _problem(location, error_message or f"below minimum {schema['minimum']}", value)
+            )
+        if "maximum" in schema and value > schema["maximum"]:
+            problems.append(
+                _problem(location, error_message or f"above maximum {schema['maximum']}", value)
+            )
+
+    if isinstance(value, list) and "items" in schema:
+        for i, item in enumerate(value):
+            _validate_value(item, schema["items"], f"{location}[{i}]", problems)
+
+    if isinstance(value, dict) and "properties" in schema:
+        _validate_object(value, schema, location, problems)
+
+
+def _validate_object(
+    obj: dict, schema: dict, location: str, problems: list, *, require: bool = True
+) -> None:
+    """Validate an object's required keys and its properties."""
+    if require:
+        for key in schema.get("required", []):
+            if key not in obj or obj[key] in (None, ""):
+                prop = schema.get("properties", {}).get(key, {})
+                problems.append(
+                    _problem(
+                        f"{location}.{key}" if location else key,
+                        prop.get("errorMessage")
+                        or f"required field {key!r} is missing or empty",
+                    )
+                )
+    for key, sub in schema.get("properties", {}).items():
+        if key in obj and obj[key] is not None:
+            _validate_value(obj[key], sub, f"{location}.{key}" if location else key, problems)
+
+
+# ------------------------------------------------------------------ contract
+
+
+class PipelineContract:
+    """Input + parameter contract for one assay, loaded from JSON files."""
+
+    def __init__(
+        self,
+        assay: str,
+        params_schema: Optional[dict] = None,
+        input_schema: Optional[dict] = None,
+        source: Optional[str] = None,
+    ) -> None:
+        self.assay = assay
+        self.params_schema = params_schema or {}
+        self.input_schema = input_schema or {}
+        self.source = source
+
+    # ------------------------------------------------------------- loading
+    @classmethod
+    def load(cls, assay: str, contracts_dir: Optional[Path] = None) -> "PipelineContract":
+        if contracts_dir is None:
+            from omicsflow import paths
+
+            contracts_dir = paths.assets_dir() / "contracts"
+        contracts_dir = Path(contracts_dir)
+
+        params_path = contracts_dir / f"{assay}.params.schema.json"
+        input_path = contracts_dir / f"{assay}.input.schema.json"
+
+        params_schema: dict = {}
+        input_schema: dict = {}
+        sources = []
+
+        for path, attr in ((params_path, "params"), (input_path, "input")):
+            if not path.exists():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ContractError(f"{path.name} is not readable JSON: {exc}") from exc
+            if attr == "params":
+                params_schema = data
+            else:
+                input_schema = data
+            sources.append(str(path))
+
+        return cls(assay, params_schema, input_schema, ", ".join(sources) or None)
+
+    # ------------------------------------------------------------ inspect
+    @property
+    def has_any_schema(self) -> bool:
+        return bool(self.params_schema or self.input_schema)
+
+    def required_params(self) -> list[str]:
+        required: list[str] = []
+        if not self.params_schema:
+            return required
+        for group in self.params_schema.get("allOf", []):
+            ref = group.get("$ref", "")
+            name = ref.rsplit("/", 1)[-1]
+            group_def = self.params_schema.get("$defs", {}).get(name, {})
+            required.extend(group_def.get("required", []))
+        return sorted(set(required))
+
+    def param_properties(self) -> dict:
+        """Flatten grouped ``$defs`` params into one ``name -> spec`` mapping."""
+        out: dict = {}
+        if not self.params_schema:
+            return out
+        for group in self.params_schema.get("allOf", []):
+            name = group.get("$ref", "").rsplit("/", 1)[-1]
+            group_def = self.params_schema.get("$defs", {}).get(name, {})
+            out.update(group_def.get("properties", {}))
+        return out
+
+    def defaults(self) -> dict:
+        return {
+            k: v["default"]
+            for k, v in self.param_properties().items()
+            if isinstance(v, dict) and "default" in v
+        }
+
+    # ------------------------------------------------------------ validate
+    def validate_params(self, params: dict) -> list[dict]:
+        """Validate run parameters; empty list means every check passed."""
+        if not self.params_schema:
+            return []
+        problems: list[dict] = []
+
+        # Group required lists are per-group; collect across all groups.
+        for group in self.params_schema.get("allOf", []):
+            name = group.get("$ref", "").rsplit("/", 1)[-1]
+            group_def = self.params_schema.get("$defs", {}).get(name, {})
+            for key in group_def.get("required", []):
+                if key not in params or params[key] in (None, ""):
+                    spec = group_def.get("properties", {}).get(key, {})
+                    problems.append(
+                        _problem(
+                            f"params.{key}",
+                            spec.get("errorMessage") or f"required parameter {key!r} is missing",
+                        )
+                    )
+
+        for key, spec in self.param_properties().items():
+            if key in params and params[key] is not None:
+                _validate_value(params[key], spec, f"params.{key}", problems)
+
+        return problems
+
+    def validate_input(self, rows: list[dict], *, require: bool = True) -> list[dict]:
+        """Validate sample-sheet rows against ``input.schema.json``."""
+        if not self.input_schema:
+            return []
+        problems: list[dict] = []
+        if not isinstance(rows, list):
+            return [_problem("input", "sample sheet must be a list of records")]
+
+        if require and not rows:
+            return [_problem("input", "sample sheet is empty")]
+
+        item_schema = self.input_schema.get("items", self.input_schema)
+        for i, row in enumerate(rows):
+            _validate_object(row, item_schema, f"rows[{i}]", problems)
+        return problems
+
+    # ------------------------------------------------------------- compare
+    def validate_all(self, params: dict, rows: Optional[list[dict]]) -> dict:
+        """Validate both params and inputs; return a status object.
+
+        ``status`` is ``valid`` / ``invalid`` / ``unvalidated``.  The third
+        state is deliberate: no schema means we did not check, and saying
+        "valid" there would be a claim we cannot support.
+        """
+        param_problems = self.validate_params(params)
+        input_problems: list[dict] = []
+        if rows is not None:
+            input_problems = self.validate_input(rows)
+        problems = param_problems + input_problems
+
+        if not self.has_any_schema:
+            return {
+                "status": "unvalidated",
+                "assay": self.assay,
+                "problems": [],
+                "warnings": [
+                    f"no contract found for assay {self.assay!r}; inputs were not validated"
+                ],
+                "schema_source": None,
+            }
+
+        return {
+            "status": "invalid" if problems else "valid",
+            "assay": self.assay,
+            "problems": problems,
+            "warnings": [],
+            "schema_source": self.source,
+            "checked_params": len(self.param_properties()),
+            "required_params": self.required_params(),
+        }
+
+
+# ------------------------------------------------------- sample sheet parsing
+
+
+def read_sample_sheet(path: str | Path) -> list[dict]:
+    """Read a CSV/TSV sample sheet into a list of string-keyed records.
+
+    Kept deliberately small: nf-core pipelines accept a CSV, so the contract
+    validator should speak the same format rather than a bespoke one.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise ContractError(f"sample sheet not found: {path}")
+
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return []
+
+    delimiter = "\t" if path.suffix.lower() in {".tsv", ".txt"} and "\t" in lines[0] else ","
+    header = [h.strip() for h in lines[0].split(delimiter)]
+
+    rows: list[dict] = []
+    for line in lines[1:]:
+        cells = [c.strip() for c in line.split(delimiter)]
+        # Pad short rows so a missing trailing column surfaces as an empty
+        # required field rather than shifting the other columns.
+        cells += [""] * (len(header) - len(cells))
+        rows.append(dict(zip(header, cells)))
+    return rows
+
+
+def cross_check_with_jsonschema(schema: dict, instance: Any) -> Optional[list[str]]:
+    """Run the reference validator too, when it happens to be installed.
+
+    Returns ``None`` when ``jsonschema`` is unavailable so callers can tell
+    "no disagreement" from "could not check".
+    """
+    try:
+        import jsonschema  # type: ignore
+    except ImportError:
+        return None
+    try:
+        validator = jsonschema.Draft202012Validator(schema)
+        return [
+            f"{'/'.join(str(p) for p in err.path) or '<root>'}: {err.message}"
+            for err in validator.iter_errors(instance)
+        ]
+    except Exception as exc:  # schema itself may be malformed
+        return [f"jsonschema could not evaluate the schema: {exc}"]

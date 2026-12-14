@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "omicsflow/scrnaseq.params.schema.json",
+  "title": "OmicsFlow scrnaseq pipeline parameters",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "#/$defs/input_output_options"
+    },
+    {
+      "$ref": "#/$defs/resource_options"
+    },
+    {
+      "$ref": "#/$defs/analysis_options"
+    }
+  ],
+  "$defs": {
+    "input_output_options": {
+      "title": "Input/output options",
+      "type": "object",
+      "fa_icon": "fas fa-terminal",
+      "description": "Where the pipeline finds its inputs and writes results.",
+      "required": [
+        "sample_sheet",
+        "reference_genome"
+      ],
+      "properties": {
+        "sample_sheet": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "errorMessage": "'sample_sheet' must be provided (Sample sheet)",
+          "help_text": "Sample sheet"
+        },
+        "reference_genome": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "errorMessage": "'reference_genome' must be provided (Reference genome)",
+          "help_text": "Reference genome"
+        },
+        "model_path": {
+          "type": "string",
+          "default": "NO_MODEL",
+          "help_text": "Model path"
+        }
+      }
+    },
+    "resource_options": {
+      "title": "Resource options",
+      "type": "object",
+      "fa_icon": "fas fa-microchip",
+      "description": "Compute resources. Defaults suit a single workstation.",
+      "properties": {
+        "threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128,
+          "default": 8
+        }
+      }
+    },
+    "analysis_options": {
+      "title": "Analysis options",
+      "type": "object",
+      "fa_icon": "fas fa-sliders-h",
+      "description": "Assay-specific switches and thresholds.",
+      "required": [],
+      "properties": {
+        "skip_doublet": {
+          "type": "boolean",
+          "default": false,
+          "help_text": "Skip doublet"
+        },
+        "skip_annotation": {
+          "type": "boolean",
+          "default": false,
+          "help_text": "Skip annotation"
+        },
+        "skip_trajectory": {
+          "type": "boolean",
+          "default": false,
+          "help_text": "Skip trajectory"
+        }
+      }
+    }
+  },
+  "validate_params": true
+}
