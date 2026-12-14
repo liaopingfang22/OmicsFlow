@@ -1,121 +1,124 @@
-# Changelog
+# OmicsFlow v1.0 — installable package
 
-All notable changes to OmicsFlow are documented here.
-This project follows [Semantic Versioning](https://semver.org/).
+> v0.3.0 → v1.0 的改造记录。只写实测确认的事实。
 
-## [0.3.0] — 2026-12-14
+## 一、从"仓库"变成"安装包"
 
-Auditability and startup-correctness release. Every claim below was verified by
-running the code on a clean host (no PostgreSQL, no `/data/output`); the test
-suite grew from 61 to 115 cases.
+### 命名空间迁移（地基）
 
-### Fixed — the backend could not be imported
+`backend/` 下 164 处顶层导入直接写 `from config` / `from services.database` / `from models.database`，只有把 `backend/` 当工作目录才成立。发布到 PyPI 后 `config`/`api`/`models`/`services` 都是无命名空间的通用名，会与用户环境冲突。
 
-- **`services/nextflow.py` created `/data/output` at import time.** Any host
-  without that directory failed at `import api.main` with `PermissionError`,
-  taking the API, the OpenAPI schema and the whole test suite with it. Paths are
-  now resolved lazily through `services/paths.py`; importing is side-effect free.
-- **`services/database.py` built the engine at import time**, requiring a live
-  driver and URL. The engine is now created on first use, and SQLite gets no
-  pool-sizing kwargs (which it rejects).
-- **`services/__init__.py` instantiated Nextflow during package import**,
-  firing the `mkdir` above. Replaced with PEP 562 lazy exports.
-- **`POST /ai/chat` returned 500**: `api/ai.py` imported `services.ai_chat`,
-  which did not exist. Implemented.
-- **Scheduled download cleanup always failed**: `services/celery_tasks.py`
-  imported `services.download_service`, which did not exist. Implemented.
+已全部迁移为 `from omicsflow.*`，布局改为 `src/omicsflow/`。
 
-### Changed — agents now carry evidence, and degrade explicitly
+**实测证据**（改造前 vs 改造后，同样在干净 venv、`cwd=/`）：
 
-- Rewrote all six agents. Each returns `evidence`, `warnings` and a `degraded`
-  flag instead of a bare `confidence: 0.9`.
-- Data steward reads the first FASTQ record (gzip-aware) to derive platform,
-  pair structure and 10x barcode geometry. Bulk assays that are genuinely
-  ambiguous at this level return `unknown` rather than a guess.
-- Pipeline advisor checks that the recommended `.nf` file **exists on disk** and
-  reports missing inputs instead of defaulting them.
-- Parameter optimizer sizes from measured input volume and host memory
-  (`/proc/meminfo`), capping at 85% of RAM; unknown input is labelled a
-  placeholder.
-- Results interpreter inventories real artifacts and **refuses to interpret an
-  empty directory**.
-- QC sentinel returns `unknown` (not `pass`) when metrics are absent, and
-  `unscored` for metrics with no defined threshold.
-- Literature agent queries NCBI E-utilities live and returns real PMIDs; on
-  failure it returns an empty list with the reason instead of hard-coded
-  citations that cannot be verified.
+| | v0.3.0 | v1.0 |
+|---|---|---|
+| `python -m build --wheel` | 成功，**96 KB / 56 文件** | 成功，**159 KB / 100 文件** |
+| wheel 内 workflows | **0** | 16 |
+| wheel 内 modules | **0** | 22 |
+| wheel 内 `config` | **缺失** | 在 |
+| 装入干净环境后 `import api.main` | **失败**（`No module named 'config'`） | **成功** |
+| `import omicsflow` | 不存在 | 成功 |
 
-### Added — searchable skill corpus
+### 模块级单例惰性化（真正让 import 成功的原因）
 
-- `services/skills_index.py`: BM25 index over `skills/*.md` with mtime-based
-  invalidation, three-tier progressive disclosure (`stats` / `search` / `read`).
-  The previous loader could only read by exact filename, so the 440-document
-  knowledge base was effectively unreachable from the API.
-- Tokenizer splits `single_cell` into `single` + `cell`, which previously made
-  whole assay families unsearchable.
+20 个模块在 import 时实例化服务并建目录 / 读配置。这不止是启动问题——它让包**装上了也跑不起来**：
 
-### Added — Sage-Med-Harness mechanisms, natively implemented
+- `storage.py`：`__init__` 里 `Path(settings.storage_path).mkdir()`
+- `nextflow.py`、`task_queue.py`、`hpc_scheduler.py`、`celery_tasks.py`、`public_data.py`、`skills_loader.py`：都在 import 期解析目录
 
-Direct integration is not possible: `sagemed-cli` requires Node >= 24.9, ships
-as a DSH plugin CLI, and documents no HTTP API, Python SDK or JSON contract for
-`search`/`inspect`. The *mechanisms* were transplanted instead:
+已把 10 个服务单例改为 PEP 562 惰性 `__getattr__`，路径解析推迟到首次使用。
 
-- `services/ecosystem.py` — component registry with audit cards (8 risk
-  signal classes, deterministic rule-based verdicts), relation graph
-  (`require` parsed from real `include {...} from "modules/..."` statements,
-  `compose_with`, `alternative_to`) with applicability conditions.
-- `services/evaluation.py` — frozen evaluation gates: `freeze()` hashes the
-  spec and locks it; an unfrozen gate refuses to evaluate; missing artifacts or
-  metrics count as failures, never skips.
+### 路径策略
 
-Audit on this repository: 484 components, 46 relations; 430
-`no_risk_identified`, 48 `needs_confirmation`, 6 `not_recommended`.
+`src/omicsflow/paths.py` 统一所有路径，遵循 XDG：
 
-### Added — API
+```
+~/.omicsflow/
+├── omicsflow.db          # SQLite（local 模式默认）
+├── config.toml
+├── data/{runs,downloads,shares}
+├── logs/
+├── cache/
+└── assets/skills/        # 首次运行下载
+```
 
-`agents` and `ecosystem` routers: `/agents/{intake,advise,optimize,interpret,qc,literature,plan,grounding-check,catalog}`
-and `/ecosystem/{stats,rebuild,components,components/{id}/neighbors,gates}`.
-`/ai/skills` is now a BM25 search, with `/ai/skills/stats` and
-`/ai/skills/categories`.
+`OMICSFLOW_HOME` 可整体重定位。**解析路径不创建目录**——`ensure_runtime_dirs()` 是显式 opt-in。
 
-### Added — single source of truth for pipelines
+### 三档模式
 
-`services/pipeline_catalog.py` reconciles the declared pipeline list with the
-workflow files actually on disk. This surfaced a documentation error:
-`atac`, `tcr` and `qc` were advertised as pipelines but have no `.nf` file.
+| 模式 | 数据库 | 队列 | 需要什么 |
+|---|---|---|---|
+| `local`（默认） | SQLite | 进程内 asyncio | 只要 Python |
+| `server` | PostgreSQL | Redis + Celery | `pip install 'omicsflow[server]'` |
+| `hpc` | PostgreSQL | Redis + Celery | 同上 + PBS/Slurm |
 
-### Security
+实测：`local` 模式下 `import`、`doctor`、`serve` 全部无需 PostgreSQL/Redis/Node。
 
-- `cancel_workflow` no longer shells out to
-  `pkill -f 'nextflow.*-name <run_id>'` with an interpolated run id (command
-  injection sink, and could kill unrelated processes). It now signals the PID it
-  spawned.
-- `run_dir` sanitises the run id to a single path segment, closing `../` traversal.
-- Download archives store members by basename only; share paths are re-validated
-  against the share root before serving; tokens compare with `hmac.compare_digest`.
-- Nextflow's stdout pump previously `break`-ed on the first line containing
-  "ERROR", abandoning child output and risking a pipe deadlock. It now logs to a
-  file and drains fully with a bounded tail.
+### CLI
 
-### Documentation
+```bash
+omicsflow init [--mode local|server|hpc]   # 建 home + config.toml
+omicsflow doctor                          # 逐项 PASS/WARN/FAIL + 修复建议
+omicsflow serve [--port 8000]             # API +（若打包了）前端
+omicsflow pipeline list|show              # 管线可用性
+omicsflow skill search|show|list|stats    # 技能检索
+omicsflow assets verify|freeze|fetch      # 语料校验/冻结/下载
+```
 
-- README and this changelog now report verified counts: 16 workflows (not 17),
-  440 skills (not 438), 20 module directories / 22 `.nf` files.
-- Removed capability claims for modules that do not exist in the tree; they are
-  listed under "known limitations" instead.
+### 前端托管
 
-### Testing
+`main.py` 之前没有任何静态文件服务，前端只能另起 vite/nginx。现在若 `web/` 存在则挂载，SPA 兜底路由**在 API 路由之后**注册，不会吞掉 `/api/*`。
 
-- 61 → 115 tests. New coverage: skill index (9), agents (21), evaluation gates
-  (12), path safety + download service (12).
-- CI adds an explicit guard that `from api.main import app` succeeds on a bare
-  runner, which is the regression test for the reported startup failure.
+## 二、技能语料：改为首次运行下载
 
-## [0.2.0]
+按用户决定，440 篇 markdown **不再随包分发**（其上游来源与再分发许可未逐条核实）。
 
-Initial public feature set: 16 Nextflow workflows, RBAC, Celery, sequencer
-integration, GEO/SRA/PubMed search, Plotly visualisation, multi-agent scaffold.
+`src/omicsflow/assets.py` 实现：
 
-## [0.1.0]
+- **先验证后安装**：每个文件比对 SHA-256，不匹配即拒绝
+- **原子落地**：解压到临时目录，整批校验通过才 promote，中断不会留下"看起来完整"的半成品
+- **离线可诊断**：无网络时报错给出可执行的替代路径（手工放置 + `assets verify`），不静默返回空语料
 
-Initial commit.
+工作流（16）与模块（22）是仓库自有 MIT 资产、共 260 KB，仍随包分发。
+
+## 三、审计发现并修复的真实缺陷
+
+### 3.1 16 个 workflow 的 include 路径错位（此前无人发现）
+
+```
+include { FASTQC } from "${projectDir}/modules/quality_control/qc.nf"
+```
+
+`projectDir` = `.nf` 主脚本所在目录（`workflows/`），但 `modules/` 在仓库根。**这 16 条管线按原布局一条都跑不起来。**
+
+已改为 `${projectDir}/../modules/...`，38 处 include 全部校验指向真实存在的文件（0 缺失）。
+
+### 3.2 测试限流污染（真 bug，非测试问题）
+
+`conftest.py` 设的是裸 `RATE_LIMIT_RPM`，而限流器读取的是带前缀的设置。改名后原变量失效 → 限流器按 IP 累积 → 长测试跑到底部时无关测试被 429。已改为 `OMICSFLOW_RATE_LIMIT_RPM`。
+
+### 3.3 测试库跨用例共享
+
+`file::memory:?cache=shared` 是全进程共享一个库，一个测试注册的用户会漏到下一个，导致**单独跑通过、全量跑失败**。已改为每个测试独立临时 SQLite 文件。
+
+### 3.4 版本号硬编码
+
+`main.py` 有 3 处硬编码版本（`0.2.0` / `0.3.0`），`/health` 报的版本与实际不符。已统一读 `settings.version`。
+
+## 四、测试
+
+| | v0.3.0 | v1.0 |
+|---|---|---|
+| 测试数 | 115 | **137** |
+| 状态 | 全过 | 全过 |
+
+新增 `tests/test_packaging.py`（22 个）覆盖：路径不建目录、local 默认 SQLite、语料冻结/篡改检测/缺失检测、下载成功与拒绝未验证内容、CLI 各子命令、`doctor` 在空机上不崩。
+
+## 五、已知限制
+
+- **`atac` / `tcr` / `qc` 三条管线在注册表声明但无 `.nf` 文件**，`pipeline list` 会标 `MISS`
+- **前端未随 wheel 打包**（`frontend/dist` 未在构建流程内），当前为 API-only；`doctor` 会 WARN
+- **Nextflow 未端到端实跑**：本机无 nextflow，include 路径修复靠静态校验（38/38 存在），未做真实执行验证
+- **会话级技能语料来源许可**仍需人工确认后方可公开分发

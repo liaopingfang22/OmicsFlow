@@ -1,0 +1,102 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omicsflow"
+version = "1.0.0"
+description = "Self-hosted bioinformatics platform: Nextflow pipelines, auditable skill corpus, evidence-bound agents"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "liaopingfang22" }]
+keywords = ["bioinformatics", "nextflow", "pipeline", "single-cell", "rnaseq"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "fastapi>=0.109.0",
+    "uvicorn[standard]>=0.27.0",
+    "pydantic>=2.5.0",
+    "pydantic-settings>=2.1.0",
+    "sqlalchemy[asyncio]>=2.0.25",
+    "aiosqlite>=0.19.0",
+    "python-multipart>=0.0.6",
+    "aiofiles>=23.2.1",
+    "httpx>=0.26.0",
+    "python-jose[cryptography]>=3.3.0",
+    "passlib[bcrypt]>=1.7.4",
+    "pyyaml>=6.0",
+    "tenacity>=8.2.0",
+    # tomllib is stdlib on 3.11+; needed only on 3.10
+    "tomli>=2.0; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+# PostgreSQL + Redis + Celery: only needed for `--mode server` / `hpc`.
+server = [
+    "asyncpg>=0.29.0",
+    "redis>=5.0.1",
+    "celery>=5.3.0",
+]
+# Numeric / plotting extras used by a few convenience endpoints.
+analysis = ["numpy>=1.26.0", "pandas>=2.1.0", "biopython>=1.83"]
+test = [
+    "pytest>=7.4.0",
+    "pytest-asyncio>=0.23.0",
+    "httpx>=0.26.0",
+    "pytest-cov>=4.1.0",
+    "aiosqlite>=0.19.0",
+]
+dev = ["build>=1.0", "ruff>=0.1", "black>=23.0"]
+
+[project.scripts]
+omicsflow = "omicsflow.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/liaopingfang22/OmicsFlow"
+Issues = "https://github.com/liaopingfang22/OmicsFlow/issues"
+
+[tool.setuptools]
+# Single namespace package: everything lands under `omicsflow.*`.
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["omicsflow*"]
+
+# --------------------------------------------------------------------------
+# Package data
+#
+# workflows/ and modules/ are first-party (MIT, this repo) and small (260 KB),
+# so they ship inside the wheel. The 440-document skills corpus is NOT bundled:
+# its upstream provenance and redistribution terms have not been verified item
+# by item, so it is fetched on first run into ~/.omicsflow/assets/skills and
+# pinned by SHA-256 (see omicsflow/paths.py + omicsflow/assets.py).
+# --------------------------------------------------------------------------
+[tool.setuptools.package-data]
+omicsflow = [
+    "assets/workflows/*.nf",
+    "assets/modules/**/*.nf",
+    "assets/config/*.nf",
+    "web/**/*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-v --tb=short"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.black]
+line-length = 100

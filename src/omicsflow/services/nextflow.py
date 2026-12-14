@@ -1,0 +1,238 @@
+"""Nextflow execution service.
+
+Three behaviours here were actively harmful and are fixed:
+
+1. ``Path(settings.resolved_output_dir()).mkdir()`` ran at import time -> the backend
+   could not even be imported on a host without /data/output. Now lazy.
+2. ``cancel_workflow`` shelled out to ``pkill -f 'nextflow.*-name <run_id>'``
+   with an interpolated run id. That is a shell-injection sink and can kill
+   unrelated processes. Now uses the recorded PID, then a graceful TERM.
+3. The stdout pump ``break``-ed out of the read loop on the first line
+   containing "ERROR", abandoning the child's output and leaving the pipe to
+   fill (deadlock risk on large logs). Now drains fully with a bounded tail.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+from omicsflow.config import get_settings
+
+logger = logging.getLogger("omicsflow.nextflow")
+
+_MAX_TAIL_LINES = 200
+
+
+class NextflowService:
+    def __init__(self) -> None:
+        self._pids: dict[str, int] = {}
+
+    # -- resolved lazily so importing this module never touches disk ----------
+    @property
+    def nextflow_path(self) -> str:
+        """Resolve the nextflow executable.
+
+        A bare name ("nextflow") is looked up on PATH; a path is used as-is.
+        Returns the configured string even when missing so callers can report a
+        precise error instead of failing at import.
+        """
+        configured = get_settings().nextflow_path
+        if os.sep in configured:
+            return configured
+        return shutil.which(configured) or configured
+
+    @property
+    def workflow_dir(self) -> Path:
+        from omicsflow.services.paths import storage_layout
+
+        return storage_layout.workflow_dir
+
+    @property
+    def output_dir(self) -> Path:
+        from omicsflow.services.paths import storage_layout
+
+        return storage_layout.output_dir
+
+    @property
+    def singularity_cache(self) -> str:
+        from omicsflow.services.paths import storage_layout
+
+        return str(storage_layout.singularity_cache)
+
+    def is_available(self) -> bool:
+        exe = self.nextflow_path
+        return bool(exe) and (Path(exe).exists() or shutil.which(exe) is not None)
+
+    def build_command(self, workflow_name: str, input_files: dict, params: dict, run_id: str) -> list[str]:
+        """Build the argv for a run. Pure function — easy to unit test."""
+        workflow_file = self.workflow_dir / f"{workflow_name}.nf"
+        if not workflow_file.exists():
+            workflow_file = self.workflow_dir / "main.nf"
+
+        cmd: list[str] = [
+            self.nextflow_path,
+            "run",
+            str(workflow_file),
+            "-name",
+            str(run_id),
+        ]
+
+        settings = get_settings()
+        if settings.singularity_enabled:
+            cmd.extend(["-with-singularity", "-singularity-cache", self.singularity_cache])
+
+        for key, value in input_files.items():
+            cmd.extend([f"--{key}", str(value)])
+
+        for key, value in (params or {}).items():
+            if isinstance(value, bool):
+                if value:
+                    cmd.append(f"--{key}")
+            else:
+                cmd.extend([f"--{key}", str(value)])
+
+        return cmd
+
+    async def run_workflow(
+        self,
+        workflow_name: str,
+        input_files: dict,
+        params: dict,
+        run_id: str,
+    ) -> dict:
+        from omicsflow.services.paths import storage_layout
+
+        work_dir = storage_layout.run_dir(run_id)
+        cmd = self.build_command(workflow_name, input_files, params, run_id)
+
+        if not self.is_available():
+            return {
+                "run_id": run_id,
+                "status": "failed",
+                "work_dir": str(work_dir),
+                "return_code": None,
+                "log": (
+                    f"nextflow executable not found (configured: {self.nextflow_path!r}). "
+                    "Install Nextflow or set NEXTFLOW_PATH."
+                ),
+                "command": " ".join(shlex.quote(c) for c in cmd),
+            }
+
+        log_path = work_dir / "run.log"
+        logger.info("Launching nextflow: %s", " ".join(shlex.quote(c) for c in cmd))
+
+        with open(log_path, "w") as log_file:
+            process = subprocess.Popen(
+                cmd,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+                cwd=str(work_dir),
+            )
+            self._pids[run_id] = process.pid
+            try:
+                return_code = process.wait()
+            finally:
+                self._pids.pop(run_id, None)
+
+        tail = self._tail(log_path, _MAX_TAIL_LINES)
+        return {
+            "run_id": run_id,
+            "status": "completed" if return_code == 0 else "failed",
+            "work_dir": str(work_dir),
+            "return_code": return_code,
+            "log": tail,
+            "log_path": str(log_path),
+            "command": " ".join(shlex.quote(c) for c in cmd),
+        }
+
+    @staticmethod
+    def _tail(path: Path, n: int) -> str:
+        try:
+            with open(path, "r", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            return ""
+        return "".join(lines[-n:]).strip()
+
+    async def get_task_status(self, run_id: str) -> dict:
+        from omicsflow.services.paths import storage_layout
+
+        work_dir = storage_layout.run_dir(run_id)
+        # Nextflow writes .nextflow.log; we also write run.log ourselves.
+        for candidate in (work_dir / "run.log", work_dir / ".nextflow.log"):
+            if candidate.exists():
+                content = self._tail(candidate, 50).lower()
+                if "error" in content or "failed" in content:
+                    status = "failed"
+                elif "completed" in content or "succeeded" in content:
+                    status = "completed"
+                else:
+                    status = "running"
+                return {"status": status, "log_file": str(candidate)}
+        return {"status": "not_found"}
+
+    async def cancel_workflow(self, run_id: str) -> dict:
+        """Terminate a run by recorded PID.
+
+        No shell interpolation, no pattern matching: we only ever signal a PID
+        we ourselves spawned in this process.
+        """
+        pid = self._pids.get(run_id)
+        if pid is None:
+            return {
+                "status": "not_cancellable",
+                "run_id": run_id,
+                "detail": "No live process tracked for this run in the current worker.",
+            }
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            self._pids.pop(run_id, None)
+            return {"status": "already_exited", "run_id": run_id}
+        return {"status": "cancelled", "run_id": run_id, "pid": pid}
+
+    def list_workflows(self) -> list:
+        directory = self.workflow_dir
+        if not directory.exists():
+            return []
+        workflows = []
+        for nf_file in sorted(directory.glob("*.nf")):
+            workflows.append(
+                {
+                    "name": nf_file.stem,
+                    "file": str(nf_file),
+                    "modified": datetime.fromtimestamp(nf_file.stat().st_mtime).isoformat(),
+                }
+            )
+        return workflows
+
+
+_nextflow_service_singleton = None
+
+
+def get_nextflow_service():
+    """Lazily construct the service.
+
+    Module-level instantiation ran at import time, which could touch the
+    filesystem or read settings the caller had not configured yet.
+    """
+    global _nextflow_service_singleton
+    if _nextflow_service_singleton is None:
+        _nextflow_service_singleton = NextflowService()
+    return _nextflow_service_singleton
+
+
+def __getattr__(name: str):
+    if name == 'nextflow_service':
+        return get_nextflow_service()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
