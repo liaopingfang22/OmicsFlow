@@ -185,6 +185,23 @@ def _validate_object(
 # ------------------------------------------------------------------ contract
 
 
+def _contracts_dir_for_default_path() -> Path:
+    """Where the shipped contracts live when no explicit dir is given.
+
+    These schemas are *published specifications* about the pipelines, not
+    relocatable user content, so they ship inside the package. Resolving them
+    against ``$HOME`` (as ``assets_dir`` once did) made a clean install load
+    zero contracts and answer UNVALIDATED for every assay.
+
+    Kept as a named function so tests can assert that the directory the loader
+    reads is the same one the schemas are installed into, instead of only
+    checking that some file exists somewhere.
+    """
+    from omicsflow import paths
+
+    return paths.assets_dir() / "contracts"
+
+
 class PipelineContract:
     """Input + parameter contract for one assay, loaded from JSON files."""
 
@@ -204,9 +221,7 @@ class PipelineContract:
     @classmethod
     def load(cls, assay: str, contracts_dir: Optional[Path] = None) -> "PipelineContract":
         if contracts_dir is None:
-            from omicsflow import paths
-
-            contracts_dir = paths.assets_dir() / "contracts"
+            contracts_dir = _contracts_dir_for_default_path()
         contracts_dir = Path(contracts_dir)
 
         params_path = contracts_dir / f"{assay}.params.schema.json"

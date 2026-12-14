@@ -427,14 +427,48 @@ def test_shipped_contract_loads_without_explicit_dir():
 
 
 def test_shipped_contracts_cover_every_available_workflow():
-    """Every assay with a workflow on disk must also have a contract."""
+    """Every assay with a workflow on disk must load a contract by default.
+
+    Note this goes through ``PipelineContract.load`` WITHOUT ``contracts_dir``,
+    i.e. the same resolution the CLI uses. A version of this test that read
+    ``paths.bundled_assets()`` directly would bypass ``assets_dir()`` and stay
+    green even when the CLI could not see any contract — it would assert the
+    file exists on disk rather than that the loader can find it.
+    """
     from omicsflow.services.pipeline_catalog import list_pipelines
 
     data = list_pipelines()
-    missing = []
+    unvalidated = []
     for entry in data["pipelines"]:
         if not entry["available"]:
             continue
-        if PipelineContract.load(entry["assay"]) is None:
-            missing.append(entry["assay"])
-    assert not missing, f"available pipelines with no contract: {missing}"
+        contract = PipelineContract.load(entry["assay"])
+        # ``load`` NEVER returns None: with no schema files it hands back an
+        # empty contract, so ``contract is None`` is a tautology that would stay
+        # green even when nothing loaded. Ask the contract what it actually
+        # knows instead: an empty param set must be REJECTED by a real schema.
+        status = contract.validate_all({}, None)["status"]
+        if status == "unvalidated":
+            unvalidated.append(entry["assay"])
+    assert not unvalidated, (
+        f"available pipelines whose contract is empty on the default path "
+        f"(UNVALIDATED means no schema was found): {unvalidated}"
+    )
+
+
+def test_contract_loader_and_cli_agree_on_the_same_directory():
+    """The loader's default dir must be the one the CLI actually reads.
+
+    Guards against a refactor that fixes the path in one place only. This is the
+    assertion that would have caught the original defect: the schemas were on
+    disk *and* the loader looked somewhere else.
+    """
+    from omicsflow import paths
+    from omicsflow.contracts import _contracts_dir_for_default_path
+
+    loader_dir = Path(_contracts_dir_for_default_path()).resolve()
+    shipped_dir = (paths.bundled_assets() / "contracts").resolve()
+    assert loader_dir == shipped_dir, (
+        f"loader reads {loader_dir} but the schemas ship in {shipped_dir}; "
+        "a clean install would report UNVALIDATED for every assay"
+    )
