@@ -202,11 +202,30 @@ def cmd_doctor(args) -> int:
               f"`omicsflow run` will be unavailable")
         warnings += 1
 
-    if not shutil.which("java"):
+    # Java 17+ is not a preference: Nextflow 24+ refuses older JVMs, and on JDK
+    # 17 Kryo cannot write task cache records without --add-opens, which makes
+    # `-resume` re-run everything while looking like it worked. Report both.
+    java_bin = shutil.which("java")
+    if not java_bin:
         _warn("java not on PATH -- Nextflow requires it")
         warnings += 1
     else:
-        _ok("java present")
+        try:
+            jout = subprocess.run([java_bin, "-version"], capture_output=True, text=True, timeout=15)
+            jraw = (jout.stdout or "") + (jout.stderr or "")
+            jver = _version_tuple(next((l for l in jraw.splitlines() if "version" in l.lower()), ""))
+            if jver and jver[0] >= 17:
+                _ok(f"java {'.'.join(map(str, jver[:2]))} present (>= 17 required by Nextflow 24+)")
+            else:
+                major = jver[0] if jver else "?"
+                _warn(f"java {major} is too old -- Nextflow 24+ needs 17+; "
+                      f"`omicsflow run` will fail at launch")
+                warnings += 1
+        except (subprocess.SubprocessError, OSError):
+            _ok("java present")
+
+    _info("JVM flags for JDK 17+ task caching are injected automatically;")
+    _info("a manual `nextflow run` needs the same --add-opens flags for -resume to work")
 
     # --- containers -------------------------------------------------------
     print("\n[Containers]")
@@ -646,10 +665,16 @@ def cmd_run(args) -> int:
 
     output_dir = Path(args.outdir).expanduser() if args.outdir else service.output_dir
 
+    # Build the argv once, before branching. Previously this was only assigned
+    # inside the dry-run branch, so a real run hit UnboundLocalError before it
+    # could launch anything.
+    argv = service.build_command(
+        entry["workflow"], {}, params, run_id, resume=args.resume
+    )
+    manifest.set_command(argv)
+
     print(f"run {run_id}: {args.assay}")
     if args.dry_run:
-        argv = service.build_command(entry["workflow"], {}, params, run_id, resume=args.resume)
-        manifest.set_command(argv)
         manifest.note("dry run; Nextflow was not invoked")
         manifest.finish("planned")
         path = manifest.write(output_dir / run_id)
@@ -657,8 +682,14 @@ def cmd_run(args) -> int:
         print(f"manifest: {path}")
         return 0
 
-    manifest.set_command(argv)
-    result = asyncio.run(service.run_workflow(entry["workflow"], {}, params, run_id))
+    # ``resume`` has to be forwarded here as well: build_command honoured it,
+    # but the service call used to drop it, so ``--resume`` on the CLI silently
+    # did nothing and every run started from zero.
+    result = asyncio.run(
+        service.run_workflow(
+            entry["workflow"], {}, params, run_id, resume=args.resume
+        )
+    )
 
     status = "completed" if result.get("status") == "completed" else "failed"
     manifest.finish(status)

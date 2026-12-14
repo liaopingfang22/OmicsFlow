@@ -326,8 +326,12 @@ def test_work_dir_is_pinned_so_resume_can_find_the_cache():
     assert "-w" in with_wd
     assert with_wd[with_wd.index("-w") + 1] == "/tmp/wd"
 
+    # An omitted work dir must still produce one. This assertion used to require
+    # the opposite ("a run without a work dir must not invent one"), which read
+    # as defensive but encoded the defect: the dry-run command then carried no
+    # ``-w``, and copy-pasting it into a ``--resume`` found no cache.
     no_wd = svc.build_command("rnaseq_workflow", {}, {}, "r1")
-    assert "-w" not in no_wd, "a run without a work dir must not invent one"
+    assert "-w" in no_wd, "work dir must be defaulted, not omitted"
 
 
 def test_run_workflow_pins_a_per_run_work_dir(monkeypatch, tmp_path):
@@ -340,3 +344,76 @@ def test_run_workflow_pins_a_per_run_work_dir(monkeypatch, tmp_path):
     assert "work_dir=str(work_dir" in src.replace(" ", ""), (
         "run_workflow must pass its own work dir, otherwise -resume cannot reuse anything"
     )
+
+
+# ---------------------------------------------------------------------------
+# CLI wiring
+#
+# These guard two defects that only show up on the CLI path, which is the path
+# users actually take. Unit tests on ``build_command`` alone could not see them.
+# ---------------------------------------------------------------------------
+
+
+def test_dry_run_always_emits_a_work_dir():
+    """``-w`` must appear even without ``--resume``.
+
+    The printed dry-run command is what a user copies and re-runs. If it omits
+    ``-w``, a later ``--resume`` finds no cache and silently re-executes
+    everything.
+    """
+    from omicsflow.services.nextflow import NextflowService
+
+    cmd = NextflowService().build_command("rnaseq_workflow", {}, {}, "r1")
+    assert "-w" in cmd, "dry-run command has no work dir; -resume would find no cache"
+
+
+def test_dry_run_and_real_run_use_the_same_work_dir():
+    """Both paths must resolve ``-w`` to the same directory."""
+    from omicsflow.services.nextflow import NextflowService
+
+    svc = NextflowService()
+    implicit = svc.build_command("rnaseq_workflow", {}, {}, "same-run")
+    explicit = svc.build_command(
+        "rnaseq_workflow", {}, {}, "same-run",
+        work_dir=str(svc.output_dir / "same-run" / "work"),
+    )
+    assert (
+        implicit[implicit.index("-w") + 1] == explicit[explicit.index("-w") + 1]
+    ), "dry-run and real run would use different work dirs"
+
+
+def test_cli_run_forwards_resume_to_the_service():
+    """``--resume`` must reach ``run_workflow``, not just ``build_command``.
+
+    It was accepted by the parser and honoured when building argv, but dropped
+    at the service call, so the flag silently did nothing on a real run. The
+    assertion therefore targets the ``run_workflow(...)`` call specifically —
+    an earlier version merely grepped for ``resume=args.resume`` anywhere in
+    ``cmd_run``, which also matched the ``build_command`` call and stayed green
+    even with the service call stripped.
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    from omicsflow import cli
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(cli.cmd_run)))
+    forwarded = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        name = getattr(fn, "attr", None) or getattr(fn, "id", None)
+        if name != "run_workflow":
+            continue
+        for kw in node.keywords:
+            if kw.arg == "resume":
+                src = ast.unparse(kw.value)
+                forwarded = src == "args.resume"
+    assert forwarded, "--resume is not forwarded to run_workflow(...)"
+
+    # The argv must be built before the dry-run branch, or a real run raises
+    # UnboundLocalError on `argv` before it can launch anything.
+    source = textwrap.dedent(inspect.getsource(cli.cmd_run))
+    assert source.index("argv = service.build_command") < source.index("if args.dry_run:")

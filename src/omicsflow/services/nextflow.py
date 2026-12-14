@@ -116,8 +116,15 @@ class NextflowService:
         # an explicit work dir Nextflow uses its default, so a resumed run finds
         # nothing to reuse and silently re-executes everything -- -resume looks
         # enabled while doing nothing.
-        if work_dir:
-            cmd.extend(["-w", str(work_dir)])
+        # ``-w`` must be present even for a dry run: without it the printed
+        # command omits the work dir, and a later ``--resume`` with that command
+        # would look resumable while finding no cache at all. Default to the
+        # same path ``run_workflow`` uses so both paths agree.
+        if work_dir is None:
+            from omicsflow.services.paths import storage_layout
+
+            work_dir = str(storage_layout.run_dir(str(run_id)) / "work")
+        cmd.extend(["-w", str(work_dir)])
 
         if resume:
             # ``-resume`` and ``-name`` are NOT mutually exclusive: Nextflow
