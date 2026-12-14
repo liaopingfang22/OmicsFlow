@@ -1,3 +1,5 @@
+from typing import Optional
+
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,6 +9,9 @@ from omicsflow.services.auth import decode_access_token
 from omicsflow.models.database import User
 
 security = HTTPBearer()
+# auto_error=False so the optional dependency can distinguish
+# "no credentials supplied" from "bad credentials".
+optional_bearer = HTTPBearer(auto_error=False)
 
 
 async def get_current_user(
@@ -58,3 +63,53 @@ async def get_current_superuser(
             detail="Not enough permissions",
         )
     return current_user
+
+
+# ---------------------------------------------------------------------------
+# Mode-aware authentication
+#
+# ``local`` mode is a single-user install on a workstation: demanding a JWT
+# there makes the first run fail for no security benefit.  ``server``/``hpc``
+# are shared, so the same endpoints must be authenticated.  One dependency
+# encodes that decision instead of every router re-deriving it.
+# ---------------------------------------------------------------------------
+
+
+async def require_user_when_shared(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(optional_bearer),
+    db: AsyncSession = Depends(get_db),
+) -> Optional["User"]:
+    """Authenticate when the deployment is shared; allow anonymous in local mode.
+
+    Returning ``None`` in local mode is deliberate: it means "no identity in
+    this install", which is different from "authentication failed".
+    """
+    from omicsflow.config import get_settings
+
+    settings = get_settings()
+    shared = getattr(settings, "mode", "local") != "local"
+
+    if credentials is None:
+        if not shared:
+            return None
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    username = decode_access_token(credentials.credentials)
+    if username is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    result = await db.execute(select(User).where(User.username == username))
+    user = result.scalar_one_or_none()
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive"
+        )
+    return user

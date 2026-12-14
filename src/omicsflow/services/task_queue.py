@@ -229,5 +229,16 @@ async def cancel_task(task_id: str) -> bool:
             logger.warning(f"PID file read failed for {task_id}: {e}")
     else:
         logger.warning(f"No PID file found for task {task_id}, using nextflow stop")
-        os.system(f"nextflow stop {task_id}")
+        # ``task_id`` is caller-supplied. Interpolating it into a shell string
+        # was a command-injection sink (e.g. id = "x; rm -rf ~"). Pass it as an
+        # argv element instead so the shell is never involved.
+        try:
+            subprocess.run(
+                ["nextflow", "stop", str(task_id)],
+                check=False,
+                timeout=30,
+                capture_output=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning(f"nextflow stop failed for {task_id}: {exc}")
     return True

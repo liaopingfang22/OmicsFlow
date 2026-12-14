@@ -13,6 +13,7 @@ Three behaviours here were actively harmful and are fixed:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -160,19 +161,13 @@ class NextflowService:
         log_path = work_dir / "run.log"
         logger.info("Launching nextflow: %s", " ".join(shlex.quote(c) for c in cmd))
 
-        with open(log_path, "w") as log_file:
-            process = subprocess.Popen(
-                cmd,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                text=True,
-                cwd=str(work_dir),
-            )
-            self._pids[run_id] = process.pid
-            try:
-                return_code = process.wait()
-            finally:
-                self._pids.pop(run_id, None)
+        # A genomics run takes hours. ``process.wait()`` inside an ``async def``
+        # blocks the single event loop, so *every* other request — health checks,
+        # task polling, the UI — stops responding for that whole duration. The
+        # wait is pushed onto a worker thread; the event loop stays free.
+        return_code = await asyncio.to_thread(
+            self._spawn_and_wait, cmd, log_path, work_dir, run_id
+        )
 
         tail = self._tail(log_path, _MAX_TAIL_LINES)
         return {
@@ -184,6 +179,28 @@ class NextflowService:
             "log_path": str(log_path),
             "command": " ".join(shlex.quote(c) for c in cmd),
         }
+
+    def _spawn_and_wait(
+        self, cmd: list[str], log_path: Path, work_dir: Path, run_id: str
+    ) -> int:
+        """Spawn the child and block until it exits — on a worker thread.
+
+        Kept separate from :meth:`run_workflow` so the blocking part is an
+        explicit, isolated call rather than something hidden inside ``async``.
+        """
+        with open(log_path, "w") as log_file:
+            process = subprocess.Popen(
+                cmd,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+                cwd=str(work_dir),
+            )
+            self._pids[run_id] = process.pid
+            try:
+                return process.wait()
+            finally:
+                self._pids.pop(run_id, None)
 
     @staticmethod
     def _tail(path: Path, n: int) -> str:

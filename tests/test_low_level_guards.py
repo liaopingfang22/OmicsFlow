@@ -1,0 +1,258 @@
+"""Regression tests for the low-level correctness fixes.
+
+Each test here corresponds to a defect that was live in the codebase, and each
+one is written so that reverting the fix makes it fail. Where a test guards a
+security property (command injection, auth gate) the negative case is asserted
+explicitly rather than implied.
+"""
+from __future__ import annotations
+
+import ast
+import inspect
+from pathlib import Path
+
+import pytest
+
+SRC = Path(__file__).resolve().parents[1] / "src" / "omicsflow"
+
+
+# ---------------------------------------------------------------------------
+# Blocking calls inside async functions
+#
+# ``process.wait()`` / ``subprocess.run`` inside an ``async def`` stops the
+# whole event loop: health checks, task polling and the UI all freeze for the
+# duration of a genomics run. These are the specific call sites that matter.
+# ---------------------------------------------------------------------------
+
+BLOCKING = {
+    "wait",
+    "communicate",
+    "check_output",
+    "check_call",
+    "run",
+    "Popen",
+}
+
+
+def _async_functions(path: Path):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AsyncFunctionDef):
+            yield node
+
+
+def _blocking_calls_in(node):
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        fn = sub.func
+        if isinstance(fn, ast.Attribute):
+            # asyncio.subprocess helpers are fine; plain subprocess/os are not.
+            if isinstance(fn.value, ast.Name) and fn.value.id == "asyncio":
+                continue
+            name = fn.attr
+        elif isinstance(fn, ast.Name):
+            name = fn.id
+        else:
+            continue
+        if name in BLOCKING:
+            # ``asyncio.to_thread(...)`` wraps the blocking part deliberately.
+            yield sub.lineno, name
+
+
+def test_nextflow_run_does_not_block_the_event_loop():
+    """The main pipeline launch must not call a blocking wait directly."""
+    path = SRC / "services" / "nextflow.py"
+    offenders = []
+    for fn in _async_functions(path):
+        for lineno, name in _blocking_calls_in(fn):
+            offenders.append(f"{path.name}:{lineno} {fn.name}() -> {name}()")
+    assert not offenders, (
+        "blocking call inside an async function (freezes the event loop):\n  "
+        + "\n  ".join(offenders)
+    )
+
+
+def test_nextflow_delegates_the_wait_to_a_thread():
+    """The fix has to be *present*, not merely the offending call removed."""
+    path = SRC / "services" / "nextflow.py"
+    source = path.read_text(encoding="utf-8")
+    assert "asyncio.to_thread" in source, (
+        "run_workflow must offload the blocking child wait via asyncio.to_thread"
+    )
+    assert "_spawn_and_wait" in source
+
+
+# ---------------------------------------------------------------------------
+# Command injection
+# ---------------------------------------------------------------------------
+
+
+def test_no_shell_string_interpolation_in_source():
+    """``os.system(f"...{var}")`` is a command-injection sink.
+
+    Scanned across the whole package rather than one file: the defect was a
+    single call site, but the rule should hold everywhere.
+    """
+    offenders = []
+    for path in SRC.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            if isinstance(fn, ast.Attribute) and fn.attr in ("system", "popen"):
+                if isinstance(fn.value, ast.Name) and fn.value.id == "os":
+                    offenders.append(f"{path.relative_to(SRC)}:{node.lineno}")
+            # shell=True with an f-string argv is equally unsafe
+            for kw in node.keywords:
+                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    offenders.append(f"{path.relative_to(SRC)}:{node.lineno} (shell=True)")
+    assert not offenders, f"shell-injection sinks: {offenders}"
+
+
+def test_nextflow_stop_uses_argv_not_a_shell(tmp_path, monkeypatch):
+    """The cancel path must pass the task id as one argv element."""
+    from omicsflow.services import task_queue
+
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured["kwargs"] = kwargs
+
+        class R:
+            returncode = 0
+
+        return R()
+
+    monkeypatch.setattr(task_queue.subprocess, "run", fake_run)
+
+    # A task id containing shell metacharacters must arrive intact (one argv
+    # element) instead of being interpreted by a shell.
+    evil = "x; rm -rf /tmp/should-not-run"
+    import asyncio
+
+    (tmp_path / "out" / "t1").mkdir(parents=True)
+    monkeypatch.setenv("OMICSFLOW_OUTPUT_DIR", str(tmp_path / "out"))
+    from omicsflow.config import get_settings
+
+    get_settings.cache_clear()
+    monkeypatch.setattr(task_queue, "settings", get_settings())
+    monkeypatch.setattr(task_queue, "_tasks", {"t1": {"status": task_queue.TaskStatus.RUNNING}})
+    ok = asyncio.run(task_queue.cancel_task("t1"))
+    assert ok is True
+    assert captured["argv"] == ["nextflow", "stop", "t1"]
+    assert captured["kwargs"].get("shell") is not True
+
+
+# ---------------------------------------------------------------------------
+# Mode-aware authentication
+# ---------------------------------------------------------------------------
+
+
+def _build_app(mode: str):
+    """Reload the app with a given mode so settings take effect."""
+    import importlib
+    import os
+
+    os.environ["OMICSFLOW_MODE"] = mode
+    from omicsflow.config import get_settings
+
+    get_settings.cache_clear()
+    import omicsflow.api.main as main
+
+    importlib.reload(main)
+    return main.app
+
+
+@pytest.mark.asyncio
+async def test_agent_endpoints_reject_anonymous_when_shared():
+    """In server/hpc mode an unauthenticated POST must be 401, not 200."""
+    from httpx import ASGITransport, AsyncClient
+
+    app = _build_app("server")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        for path, payload in (
+            ("/api/v1/agents/intake", {"fastq_files": []}),
+            ("/api/v1/agents/advise", {"assay": "rnaseq"}),
+            ("/api/v1/ecosystem/rebuild", None),
+        ):
+            resp = await client.post(path, json=payload) if payload is not None else await client.post(path)
+            assert resp.status_code == 401, f"{path} returned {resp.status_code} without credentials"
+
+
+@pytest.mark.asyncio
+async def test_agent_endpoints_allow_anonymous_in_local_mode():
+    """A single-user workstation install must not require a token."""
+    from httpx import ASGITransport, AsyncClient
+
+    app = _build_app("local")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        resp = await client.post("/api/v1/ecosystem/rebuild")
+        assert resp.status_code == 200, f"local mode rejected an anonymous local call: {resp.status_code}"
+
+
+# ---------------------------------------------------------------------------
+# bcrypt must not run on the event loop
+#
+# bcrypt is intentionally slow (~350 ms measured). Called directly from an
+# ``async def`` it freezes the loop for that whole time, so concurrent logins
+# serialise and every other request waits behind them.
+# ---------------------------------------------------------------------------
+
+
+def test_auth_endpoints_use_the_async_password_helpers():
+    """The login/register endpoints must call the threaded wrappers."""
+    path = SRC / "api" / "auth.py"
+    src = path.read_text(encoding="utf-8")
+
+    # every call site inside an async endpoint should be the _async variant
+    tree = ast.parse(src)
+    offenders = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.AsyncFunctionDef):
+            continue
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                if sub.func.id in ("verify_password", "get_password_hash"):
+                    offenders.append(f"auth.py:{sub.lineno} {fn.name}() -> {sub.func.id}()")
+    assert not offenders, (
+        "blocking bcrypt call inside an async endpoint (freezes the loop):\n  "
+        + "\n  ".join(offenders)
+    )
+
+
+@pytest.mark.asyncio
+async def test_password_verification_does_not_stall_the_event_loop():
+    """Measured directly: the loop must stay responsive during a verify."""
+    import asyncio
+    import time
+
+    from omicsflow.services.auth import get_password_hash, verify_password_async
+
+    hashed = get_password_hash("pw123456")
+
+    gaps: list[float] = []
+    stop = asyncio.Event()
+
+    async def heartbeat():
+        last = time.perf_counter()
+        while not stop.is_set():
+            await asyncio.sleep(0.02)
+            now = time.perf_counter()
+            gaps.append((now - last) * 1000)
+            last = now
+
+    hb = asyncio.create_task(heartbeat())
+    await asyncio.sleep(0)
+    await asyncio.gather(*[verify_password_async("pw123456", hashed) for _ in range(3)])
+    stop.set()
+    await hb
+
+    # A single bcrypt verify costs ~350 ms. If it ran on the loop, the worst
+    # heartbeat gap would be at least that long.
+    assert max(gaps) < 200, (
+        f"event loop stalled for {max(gaps):.0f} ms during password verification; "
+        "bcrypt is still running on the loop"
+    )

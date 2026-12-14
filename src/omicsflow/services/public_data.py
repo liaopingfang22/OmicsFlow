@@ -62,17 +62,47 @@ class PublicDataService:
     async def download_sra_run(self, srr_id: str, user_id: str) -> dict:
         output_dir = self.download_dir / user_id / srr_id
         output_dir.mkdir(parents=True, exist_ok=True)
+        # ``srr_id`` reaches us from a query string. The original built a shell
+        # string ("cd ... && prefetch {srr_id} && ...") so an id like
+        # "SRR1; rm -rf ~" would execute. Validate the accession and call the
+        # binaries with argv, never through a shell.
+        import re
+
+        if not re.fullmatch(r"[A-Za-z]{3}[0-9]{6,}", str(srr_id)):
+            return {
+                "status": "invalid_id",
+                "error": f"not a valid SRA run accession: {srr_id!r}",
+                "expected": "three letters followed by 6+ digits, e.g. SRR1234567",
+            }
+
+        output = []
         try:
-            cmd = f"cd {output_dir} && prefetch {srr_id} && fasterq-dump {srr_id} --threads 4 --outdir ."
-            process = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-            output = []
-            async for line in process.stdout:
-                output.append(line.decode().strip())
-            await process.wait()
-            if process.returncode == 0:
-                fastq_files = list(output_dir.glob("*.fastq*"))
-                return {"status": "completed", "srr_id": srr_id, "output_dir": str(output_dir), "files": [str(f) for f in fastq_files]}
-            return {"status": "failed", "error": "\n".join(output[-20:])}
+            for argv in (
+                ["prefetch", srr_id, "--output-directory", str(output_dir)],
+                ["fasterq-dump", srr_id, "--threads", "4", "--outdir", str(output_dir)],
+            ):
+                process = await asyncio.create_subprocess_exec(
+                    *argv,
+                    cwd=str(output_dir),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                stdout, _ = await process.communicate()
+                output.extend(stdout.decode(errors="replace").splitlines())
+                if process.returncode != 0:
+                    return {
+                        "status": "failed",
+                        "error": "\n".join(output[-20:]),
+                        "failed_step": argv[0],
+                    }
+
+            fastq_files = sorted(output_dir.glob("*.fastq*"))
+            return {
+                "status": "completed",
+                "srr_id": srr_id,
+                "output_dir": str(output_dir),
+                "files": [str(f) for f in fastq_files],
+            }
         except FileNotFoundError:
             return {"status": "tool_missing", "error": "Install SRA Toolkit: conda install -c bioconda sra-tools", "manual_cmd": f"prefetch {srr_id} && fasterq-dump {srr_id}"}
         except Exception as e:

@@ -10,11 +10,12 @@ Endpoints:
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, status, Depends
 
 from omicsflow.services.ecosystem import component_registry
 from omicsflow.services.evaluation import answer_grounding_gate, run_acceptance_gate
 
+from omicsflow.api.deps import require_user_when_shared
 router = APIRouter(prefix="/ecosystem", tags=["Ecosystem"])
 
 
@@ -25,7 +26,9 @@ async def ecosystem_stats():
 
 
 @router.post("/rebuild")
-async def rebuild_ecosystem():
+async def rebuild_ecosystem(
+    _user=Depends(require_user_when_shared),
+):
     """Re-scan skills/workflows/modules and re-audit. Safe to call repeatedly."""
     return component_registry.build(force=True)
 

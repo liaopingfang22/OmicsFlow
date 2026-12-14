@@ -6,7 +6,15 @@ from datetime import timedelta
 from typing import List
 
 from omicsflow.services.database import get_db
-from omicsflow.services.auth import verify_password, create_access_token, create_refresh_token, decode_refresh_token, get_password_hash
+from omicsflow.services.auth import (
+    create_access_token,
+    create_refresh_token,
+    decode_refresh_token,
+    get_password_hash,
+    get_password_hash_async,
+    verify_password,
+    verify_password_async,
+)
 from omicsflow.services.rbac import check_permission
 from omicsflow.models.database import User
 from omicsflow.models.schemas import UserCreate, UserResponse, UserUpdate, Token
@@ -37,7 +45,7 @@ async def register(
         username=user_data.username,
         email=user_data.email,
         full_name=user_data.full_name,
-        hashed_password=get_password_hash(user_data.password),
+        hashed_password=await get_password_hash_async(user_data.password),
         roles=user_data.roles or ["viewer"],
     )
     
@@ -56,7 +64,7 @@ async def login(
     result = await db.execute(select(User).where(User.username == form_data.username))
     user = result.scalar_one_or_none()
     
-    if not user or not verify_password(form_data.password, user.hashed_password):
+    if not user or not await verify_password_async(form_data.password, user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect username or password",
@@ -174,7 +182,7 @@ async def update_user(
     if user_data.full_name is not None:
         user.full_name = user_data.full_name
     if user_data.password is not None:
-        user.hashed_password = get_password_hash(user_data.password)
+        user.hashed_password = await get_password_hash_async(user_data.password)
     if user_data.roles is not None:
         user.roles = user_data.roles
 

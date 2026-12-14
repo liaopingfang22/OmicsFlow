@@ -8,8 +8,11 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+
+from omicsflow.api.deps import get_current_active_user, require_user_when_shared
+from omicsflow.models.database import User
 
 from omicsflow.services.agents.data_steward import data_steward
 from omicsflow.services.agents.literature_agent import literature_agent
@@ -80,7 +83,9 @@ async def pipelines_catalog():
 
 
 @router.post("/intake")
-async def intake(request: IntakeRequest):
+async def intake(request: IntakeRequest,
+    _user=Depends(require_user_when_shared),
+):
     """Identify incoming data, then advise a pipeline from that identity."""
     return await orchestrator.on_new_data(
         request.fastq_files, request.metadata, include_literature=request.include_literature
@@ -88,7 +93,9 @@ async def intake(request: IntakeRequest):
 
 
 @router.post("/advise")
-async def advise(request: AdviseRequest):
+async def advise(request: AdviseRequest,
+    _user=Depends(require_user_when_shared),
+):
     return await pipeline_advisor.recommend(
         request.assay,
         organism=request.organism,
@@ -98,7 +105,9 @@ async def advise(request: AdviseRequest):
 
 
 @router.post("/optimize")
-async def optimize(request: OptimizeRequest):
+async def optimize(request: OptimizeRequest,
+    _user=Depends(require_user_when_shared),
+):
     data_info = {
         k: v
         for k, v in {
@@ -112,24 +121,32 @@ async def optimize(request: OptimizeRequest):
 
 
 @router.post("/interpret")
-async def interpret(request: InterpretRequest):
+async def interpret(request: InterpretRequest,
+    _user=Depends(require_user_when_shared),
+):
     return await results_interpreter.interpret(
         request.task_id, request.assay, request.output_dir, request.question
     )
 
 
 @router.post("/qc")
-async def qc(request: QCRequest):
+async def qc(request: QCRequest,
+    _user=Depends(require_user_when_shared),
+):
     return await qc_sentinel.check(request.metrics, request.assay)
 
 
 @router.post("/literature")
-async def literature(request: LiteratureRequest):
+async def literature(request: LiteratureRequest,
+    _user=Depends(require_user_when_shared),
+):
     return await literature_agent.get_references(request.assay, request.limit, request.query)
 
 
 @router.post("/plan")
-async def plan(request: PlanRequest):
+async def plan(request: PlanRequest,
+    _user=Depends(require_user_when_shared),
+):
     data_info = {
         k: v
         for k, v in {"total_size_gb": request.total_size_gb, "sample_count": request.sample_count}.items()
@@ -145,7 +162,9 @@ async def plan(request: PlanRequest):
 
 
 @router.post("/grounding-check")
-async def grounding_check(payload: dict):
+async def grounding_check(payload: dict,
+    _user=Depends(require_user_when_shared),
+):
     """Grade an agent answer against the frozen grounding gate.
 
     Used by reviewers: an answer without evidence ids does not pass, and the

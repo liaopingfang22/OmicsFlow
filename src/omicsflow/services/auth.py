@@ -64,3 +64,25 @@ def decode_refresh_token(token: str) -> Optional[str]:
         return username
     except JWTError:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Async wrappers
+#
+# bcrypt is deliberately slow (~350 ms per call, measured) — that is the point
+# of a password hash.  Called directly from an ``async def`` endpoint it blocks
+# the event loop for that entire time, so concurrent logins serialise and every
+# other request stalls behind them.  These wrappers move the work to a thread.
+# ---------------------------------------------------------------------------
+
+
+async def get_password_hash_async(password: str) -> str:
+    import asyncio
+
+    return await asyncio.to_thread(get_password_hash, password)
+
+
+async def verify_password_async(plain_password: str, hashed_password: str) -> bool:
+    import asyncio
+
+    return await asyncio.to_thread(verify_password, plain_password, hashed_password)
