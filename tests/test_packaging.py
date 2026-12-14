@@ -305,3 +305,51 @@ class TestCLI:
         assert code in (0, 1)
         out = capsys.readouterr().out
         assert "PASS" in out or "FAIL" in out
+
+
+class TestWebBundle:
+    """The UI must ship inside the wheel.
+
+    For a long time `web/` was an empty directory, so `omicsflow serve` was
+    API-only and the UI existed only for people running `npm run dev` from a
+    checkout. These guards fail when the bundle regresses to empty.
+    """
+
+    def test_web_bundle_is_present(self):
+        from omicsflow import paths
+
+        web = paths.web_dist()
+        assert web.is_dir(), f"web bundle directory missing: {web}"
+        index = web / "index.html"
+        assert index.is_file(), "web/index.html missing — UI would be unreachable"
+        assert index.stat().st_size > 0, "web/index.html is empty"
+
+    def test_web_bundle_has_assets_and_css(self):
+        from omicsflow import paths
+
+        assets = list((paths.web_dist() / "assets").glob("**/*"))
+        assert assets, "no built assets — run scripts/build_frontend.sh"
+
+        css = [p for p in assets if p.suffix == ".css"]
+        assert css, "no CSS emitted"
+
+        # A tailwind build emits kilobytes; a few hundred bytes means the
+        # `@apply` directives were never compiled (the missing postcss config
+        # bug), which silently stripped the whole design system.
+        biggest = max(p.stat().st_size for p in css)
+        assert biggest > 8000, (
+            f"largest CSS is only {biggest} bytes; the stylesheet looks "
+            f"uncompiled (check frontend/postcss.config.js)"
+        )
+
+    def test_built_css_contains_no_raw_apply(self):
+        """`@apply` must be compiled away; leftovers mean Tailwind never ran."""
+        from omicsflow import paths
+
+        css_files = list((paths.web_dist() / "assets").glob("**/*.css"))
+        for path in css_files:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            assert "@apply" not in text, (
+                f"{path.name} still contains raw @apply — postcss/tailwind did "
+                f"not run during the build"
+            )

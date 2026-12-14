@@ -2,43 +2,79 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  font-family: Inter, system-ui, Avenir, Helvetica, Arial, sans-serif;
-  line-height: 1.5;
-  font-weight: 400;
-  color-scheme: light dark;
-  color: #213547;
-  background-color: #ffffff;
+/* The previous stylesheet pinned `h1 { font-size: 3.2em }`, which fought
+   every `text-2xl` utility on a heading and made page titles enormous. Base
+   typography now comes from Tailwind; only genuinely global concerns live
+   here. */
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    @apply bg-surface-muted text-ink font-sans;
+    margin: 0;
+    min-height: 100vh;
+  }
+
+  /* Numbers line up in tables when they don't shift width per digit. */
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    @apply outline-none ring-2 ring-primary-500 ring-offset-2;
+  }
 }
 
-body {
-  margin: 0;
-  min-width: 320px;
-  min-height: 100vh;
-}
+@layer components {
+  .card {
+    @apply bg-surface rounded-xl border border-surface-border shadow-card;
+  }
 
-h1 {
-  font-size: 3.2em;
-  line-height: 1.1;
-}
+  .card-header {
+    @apply px-5 py-4 border-b border-surface-border flex items-center justify-between gap-3;
+  }
 
-button {
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.6em 1.2em;
-  font-size: 1em;
-  font-weight: 500;
-  font-family: inherit;
-  background-color: #f9f9f9;
-  cursor: pointer;
-  transition: border-color 0.25s;
-}
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium
+           transition-colors disabled:opacity-50 disabled:cursor-not-allowed;
+  }
 
-button:hover {
-  border-color: #646cff;
-}
+  .btn-primary {
+    @apply btn bg-primary-600 text-white hover:bg-primary-700;
+  }
 
-button:focus,
-button:focus-visible {
-  outline: 4px auto -webkit-focus-ring-color;
+  .btn-ghost {
+    @apply btn bg-transparent text-ink-muted hover:bg-surface-muted hover:text-ink;
+  }
+
+  .btn-danger {
+    @apply btn bg-red-50 text-red-700 hover:bg-red-100;
+  }
+
+  .input {
+    @apply w-full rounded-lg border border-surface-border bg-white px-3 py-2 text-sm
+           placeholder:text-ink-faint focus:border-primary-500 focus:ring-1
+           focus:ring-primary-500 outline-none transition;
+  }
+
+  .badge {
+    @apply inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium;
+  }
+
+  .th {
+    @apply px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-ink-muted;
+  }
+
+  .td {
+    @apply px-4 py-3 text-sm text-ink;
+  }
+
+  /* Skeleton is used instead of a bare "Loading..." string so a slow API
+     reads as work-in-progress rather than a broken page. */
+  .skeleton {
+    @apply animate-pulse rounded-md bg-surface-border;
+  }
 }

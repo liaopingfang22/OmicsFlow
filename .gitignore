@@ -94,3 +94,6 @@ test_data/*.rds
 
 # Runtime output (created lazily by services/paths.py)
 runtime/
+
+# Vendored frontend build output (regenerate with scripts/build_frontend.sh)
+src/omicsflow/web/

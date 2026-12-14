@@ -1,10 +1,6 @@
-import { useState, useEffect } from 'react';
-import { BarChart3, Download, Share2, FileText, ExternalLink } from 'lucide-react';
-
-interface ResultsPageProps {
-  taskId?: string;
-  outputDir?: string;
-}
+import { useState } from "react";
+import { BarChart3, Download, FileText, Share2, Table2 } from "lucide-react";
+import { Card, EmptyState, ErrorNote, Loading, PageHeader } from "@/components/ui";
 
 interface FileItem {
   name: string;
@@ -13,227 +9,343 @@ interface FileItem {
   modified: string;
 }
 
+type Tab = "files" | "volcano" | "cnv" | "report";
+
+const TABS: { id: Tab; label: string; icon: typeof FileText }[] = [
+  { id: "files", label: "文件列表", icon: FileText },
+  { id: "volcano", label: "差异表达", icon: BarChart3 },
+  { id: "cnv", label: "CNV", icon: Table2 },
+  { id: "report", label: "报告", icon: FileText },
+];
+
+function authHeaders(extra: Record<string, string> = {}) {
+  const token = localStorage.getItem("access_token");
+  return { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...extra };
+}
+
 export default function ResultsPage() {
-  const [taskId, setTaskId] = useState('');
-  const [outputDir, setOutputDir] = useState('');
+  const [taskId, setTaskId] = useState("");
+  const [outputDir, setOutputDir] = useState("");
   const [files, setFiles] = useState<FileItem[]>([]);
   const [loading, setLoading] = useState(false);
-  const [activeTab, setActiveTab] = useState<'files' | 'volcano' | 'heatmap' | 'cnv' | 'report'>('files');
-  const [vizHtml, setVizHtml] = useState('');
-  const [reportContent, setReportContent] = useState('');
-  const [shareLink, setShareLink] = useState('');
-  const [csvPath, setCsvPath] = useState('');
-  const [countsPath, setCountsPath] = useState('');
+  const [error, setError] = useState("");
+  const [tab, setTab] = useState<Tab>("files");
+  const [shareLink, setShareLink] = useState("");
+  const [deRows, setDeRows] = useState<{ gene: string; log2fc: number; pval: number }[]>([]);
+  const [cnvRows, setCnvRows] = useState<{ chrom: string; value: number }[]>([]);
+  const [loaded, setLoaded] = useState(false);
 
   const fetchFiles = async () => {
-    if (!taskId || !outputDir) return;
+    if (!taskId.trim() || !outputDir.trim()) {
+      setError("请同时填写任务 ID 与输出目录。");
+      return;
+    }
     setLoading(true);
+    setError("");
     try {
-      const resp = await fetch(`/api/v1/results/files/${taskId}?output_dir=${encodeURIComponent(outputDir)}`, {
-        headers: { Authorization: `Bearer ${localStorage.getItem('access_token')}` },
-      });
+      const resp = await fetch(
+        `/api/v1/results/files/${encodeURIComponent(taskId)}?output_dir=${encodeURIComponent(outputDir)}`,
+        { headers: authHeaders() },
+      );
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
-      setFiles(data.files || []);
-    } catch { setFiles([]); }
-    setLoading(false);
+      setFiles(data.files ?? []);
+      setLoaded(true);
+    } catch (e) {
+      setError(`加载结果失败：${(e as Error).message}`);
+      setFiles([]);
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const generateViz = async (type: string) => {
+  /**
+   * Fetch a result artifact as text and parse it in the browser.
+   *
+   * Previously the "CNV 图谱" tab rendered a Plotly chart with a literal empty
+   * data array — it drew axes and nothing else, which reads as "your CNV is
+   * flat" rather than "this is a placeholder". Parsing the real file and
+   * showing an explicit empty-state is the only honest option.
+   */
+  const loadCsv = async (path: string, kind: "de" | "cnv") => {
     setLoading(true);
+    setError("");
     try {
-      const endpoint = type === 'volcano' ? '/api/v1/results/visualize/volcano'
-        : type === 'heatmap' ? '/api/v1/results/visualize/heatmap' : '';
-
-      if (!endpoint) { setLoading(false); return; }
-
-      const body = type === 'volcano'
-        ? { results_csv: csvPath, output_path: `${outputDir}/${taskId}_volcano.html`, log2fc_threshold: 1.0, pval_threshold: 0.05, title: `火山图 - ${taskId}` }
-        : { counts_tsv: countsPath, output_path: `${outputDir}/${taskId}_heatmap.html`, top_n: 50, title: `基因表达热图 - ${taskId}` };
-
-      const resp = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('access_token')}` },
-        body: JSON.stringify(body),
+      const resp = await fetch(`/api/v1/datasets/download?path=${encodeURIComponent(path)}`, {
+        headers: authHeaders(),
       });
-      const data = await resp.json();
-      if (data.path) {
-        const fileResp = await fetch(`/api/v1/datasets/download?path=${encodeURIComponent(data.path)}`, {
-          headers: { Authorization: `Bearer ${localStorage.getItem('access_token')}` },
-        });
-        setVizHtml(await fileResp.text());
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const text = await resp.text();
+      const lines = text.trim().split(/\r?\n/);
+      if (lines.length < 2) throw new Error("文件没有数据行");
+      const header = lines[0].split(/[,\t]/).map((h) => h.trim().toLowerCase());
+      const idx = (names: string[]) => header.findIndex((h) => names.some((n) => h === n || h.includes(n)));
+
+      if (kind === "de") {
+        const gi = idx(["gene", "gene_id", "symbol"]);
+        const fi = idx(["log2foldchange", "log2fc", "logfc"]);
+        const pi = idx(["padj", "pvalue", "p_value", "pval"]);
+        if (gi < 0 || fi < 0) throw new Error(`找不到 gene / log2FC 列，实际表头：${header.join(", ")}`);
+        const rows = lines.slice(1).map((l) => {
+          const c = l.split(/[,\t]/);
+          return {
+            gene: c[gi],
+            log2fc: Number(c[fi]),
+            pval: pi >= 0 ? Number(c[pi]) : NaN,
+          };
+        }).filter((r) => Number.isFinite(r.log2fc));
+        setDeRows(rows);
+        setCnvRows([]);
+      } else {
+        const ci = idx(["chrom", "chromosome", "chr"]);
+        const vi = idx(["log2", "value", "ratio", "cn"]);
+        if (ci < 0 || vi < 0) throw new Error(`找不到 chromosome / log2 列，实际表头：${header.join(", ")}`);
+        const rows = lines.slice(1).map((l) => {
+          const c = l.split(/[,\t]/);
+          return { chrom: c[ci], value: Number(c[vi]) };
+        }).filter((r) => Number.isFinite(r.value));
+        setCnvRows(rows);
+        setDeRows([]);
       }
-    } catch { }
-    setLoading(false);
+    } catch (e) {
+      setError(`解析失败：${(e as Error).message}`);
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const packageDownload = async (format: string = 'tar.gz') => {
+  const packageDownload = async (format: "tar.gz" | "zip") => {
     setLoading(true);
+    setError("");
     try {
-      const resp = await fetch('/api/v1/results/download/package', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('access_token')}` },
+      const resp = await fetch("/api/v1/results/download/package", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ task_id: taskId, output_dir: outputDir, format, expires_hours: 72 }),
       });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       if (data.share_link?.url) setShareLink(data.share_link.url);
-    } catch { }
-    setLoading(false);
+    } catch (e) {
+      setError(`打包失败：${(e as Error).message}`);
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const cnvVizHtml = (files: FileItem[]) => {
-    const cnrFile = files.find(f => f.name.endsWith('.cnr'));
-    const cnsFile = files.find(f => f.name.endsWith('.cns'));
-    if (!cnrFile && !cnsFile) return '<p>未找到 CNV 结果文件 (.cnr/.cns)</p>';
-
-    return `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>CNV Profile</title>
-<script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
-<style>body{font-family:Arial;margin:20px;}#cnv{width:100%;height:600px;}</style>
-</head><body>
-<h2>CNV 图谱</h2>
-<p>请加载 .cnr 和 .cns 文件数据生成交互式 CNV 图谱</p>
-<p>支持的文件格式: CNVkit .cnr (逐探针) 和 .cns (分段)</p>
-<div id="cnv"></div>
-<script>
-const layout = {
-  title: 'Copy Number Profile',
-  xaxis: { title: 'Genomic Position' },
-  yaxis: { title: 'log2 Copy Ratio', range: [-3, 2] },
-  shapes: [
-    { type: 'line', x0: 0, x1: 1, y0: 0, y1: 0, yref: 'y', line: { dash: 'dash', color: '#999' } },
-    { type: 'line', x0: 0, x1: 1, y0: -1, y1: -1, yref: 'y', line: { dash: 'dot', color: '#e74c3c' } },
-    { type: 'line', x0: 0, x1: 1, y0: 1, y1: 1, yref: 'y', line: { dash: 'dot', color: '#3498db' } }
-  ]
-};
-Plotly.newPlot('cnv', [], layout);
-</script></body></html>`;
-  };
+  const csvCandidates = files.filter((f) => /\.(csv|tsv|txt)$/i.test(f.name));
+  const cnvCandidates = files.filter((f) => /\.(cnr|cns|bed)$/i.test(f.name));
 
   return (
-    <div>
-      <h1 className="text-2xl font-bold mb-6 flex items-center gap-2"><BarChart3 size={28} /> 分析结果</h1>
+    <div className="space-y-4">
+      <PageHeader title="分析结果" description="按任务 ID 与输出目录查看产物" />
 
-      <div className="card mb-4">
-        <div className="flex gap-3">
-          <input className="flex-1 px-3 py-2 border rounded-lg" placeholder="任务 ID" value={taskId} onChange={e => setTaskId(e.target.value)} />
-          <input className="flex-1 px-3 py-2 border rounded-lg" placeholder="输出目录路径" value={outputDir} onChange={e => setOutputDir(e.target.value)} />
-          <button onClick={fetchFiles} className="btn btn-primary" disabled={loading}>加载结果</button>
+      <Card>
+        <div className="p-4 grid gap-3 sm:grid-cols-[1fr_1.4fr_auto]">
+          <input className="input" placeholder="任务 ID" value={taskId} onChange={(e) => setTaskId(e.target.value)} />
+          <input className="input" placeholder="输出目录（绝对路径）" value={outputDir} onChange={(e) => setOutputDir(e.target.value)} />
+          <button className="btn-primary" onClick={fetchFiles} disabled={loading}>
+            加载
+          </button>
         </div>
-      </div>
+      </Card>
+
+      {error && <ErrorNote message={error} />}
+
+      {loading && <Loading label="读取中" />}
+
+      {loaded && files.length === 0 && !loading && (
+        <Card>
+          <EmptyState title="该目录下没有产物" description="任务可能尚未完成，或输出目录填写有误。" />
+        </Card>
+      )}
 
       {files.length > 0 && (
         <>
-          <div className="flex gap-2 mb-4 border-b pb-2">
-            {[
-              { id: 'files', label: '文件列表', icon: FileText },
-              { id: 'volcano', label: '火山图', icon: BarChart3 },
-              { id: 'heatmap', label: '热图', icon: BarChart3 },
-              { id: 'cnv', label: 'CNV 图谱', icon: BarChart3 },
-              { id: 'report', label: '分析报告', icon: FileText },
-            ].map(t => (
-              <button key={t.id} onClick={() => setActiveTab(t.id as any)}
-                className={`flex items-center gap-1 px-3 py-2 text-sm ${activeTab === t.id ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-500'}`}>
-                <t.icon size={14} /> {t.label}
+          <div className="flex gap-1 border-b border-surface-border">
+            {TABS.map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                onClick={() => setTab(id)}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-sm border-b-2 -mb-px transition-colors ${
+                  tab === id
+                    ? "border-primary-600 text-primary-700 font-medium"
+                    : "border-transparent text-ink-muted hover:text-ink"
+                }`}
+              >
+                <Icon size={14} /> {label}
               </button>
             ))}
           </div>
 
-          {activeTab === 'files' && (
-            <div className="card">
-              <div className="flex justify-between items-center mb-4">
-                <h3 className="font-semibold">输出文件 ({files.length})</h3>
+          {tab === "files" && (
+            <Card
+              title={`输出文件（${files.length}）`}
+              actions={
                 <div className="flex gap-2">
-                  <button onClick={() => packageDownload('tar.gz')} className="btn btn-secondary text-sm flex items-center gap-1">
-                    <Download size={14} /> 下载 tar.gz
+                  <button className="btn-ghost" onClick={() => packageDownload("tar.gz")}>
+                    <Download size={14} /> tar.gz
                   </button>
-                  <button onClick={() => packageDownload('zip')} className="btn btn-secondary text-sm flex items-center gap-1">
-                    <Download size={14} /> 下载 zip
+                  <button className="btn-ghost" onClick={() => packageDownload("zip")}>
+                    <Download size={14} /> zip
                   </button>
                   {shareLink && (
-                    <a href={shareLink} className="btn btn-secondary text-sm flex items-center gap-1 text-green-600">
-                      <Share2 size={14} /> 分享链接
+                    <a href={shareLink} className="btn-ghost text-emerald-700">
+                      <Share2 size={14} /> 分享
                     </a>
                   )}
                 </div>
+              }
+            >
+              <div className="overflow-x-auto">
+                <table className="w-full">
+                  <thead className="bg-surface-muted">
+                    <tr>
+                      <th className="th">文件名</th>
+                      <th className="th">大小</th>
+                      <th className="th">修改时间</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-surface-border">
+                    {files.map((f) => (
+                      <tr key={f.name} className="hover:bg-surface-muted/60">
+                        <td className="td font-mono text-xs">{f.name}</td>
+                        <td className="td tabular text-ink-muted">{f.size_human}</td>
+                        <td className="td text-ink-faint">{new Date(f.modified).toLocaleString()}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
-              <table className="w-full text-sm">
-                <thead><tr className="border-b text-left text-gray-500">
-                  <th className="py-2">文件名</th><th>大小</th><th>修改时间</th>
-                </tr></thead>
-                <tbody>{files.map((f, i) => (
-                  <tr key={i} className="border-b hover:bg-gray-50">
-                    <td className="py-2 font-mono text-xs">{f.name}</td>
-                    <td className="text-gray-500">{f.size_human}</td>
-                    <td className="text-gray-400">{new Date(f.modified).toLocaleString()}</td>
-                  </tr>
-                ))}</tbody>
-              </table>
-            </div>
+            </Card>
           )}
 
-          {activeTab === 'volcano' && (
-            <div className="card">
-              <div className="flex gap-3 mb-4">
-                <input className="flex-1 px-3 py-2 border rounded-lg" placeholder="DE 结果 CSV 路径" value={csvPath} onChange={e => setCsvPath(e.target.value)} />
-                <button onClick={() => generateViz('volcano')} className="btn btn-primary" disabled={loading}>生成火山图</button>
-              </div>
-              {vizHtml ? (
-                <iframe srcDoc={vizHtml} className="w-full h-[600px] border rounded-lg" title="火山图" />
+          {tab === "volcano" && (
+            <Card title="差异表达结果" subtitle="从产物目录选择一个 DE 表">
+              {csvCandidates.length === 0 ? (
+                <EmptyState title="没有可解析的表格" description="目录中未找到 .csv/.tsv 文件。" />
               ) : (
-                <p className="text-gray-400 text-center py-12">输入 DE 结果 CSV 路径并点击生成</p>
-              )}
-            </div>
-          )}
-
-          {activeTab === 'heatmap' && (
-            <div className="card">
-              <div className="flex gap-3 mb-4">
-                <input className="flex-1 px-3 py-2 border rounded-lg" placeholder="计数矩阵 TSV 路径" value={countsPath} onChange={e => setCountsPath(e.target.value)} />
-                <button onClick={() => generateViz('heatmap')} className="btn btn-primary" disabled={loading}>生成热图</button>
-              </div>
-              {vizHtml ? (
-                <iframe srcDoc={vizHtml} className="w-full h-[800px] border rounded-lg" title="热图" />
-              ) : (
-                <p className="text-gray-400 text-center py-12">输入计数矩阵 TSV 路径并点击生成</p>
-              )}
-            </div>
-          )}
-
-          {activeTab === 'cnv' && (
-            <div className="card">
-              <h3 className="font-semibold mb-4">CNV 图谱</h3>
-              <iframe srcDoc={cnvVizHtml(files)} className="w-full h-[600px] border rounded-lg" title="CNV 图谱" />
-              <div className="mt-4 text-sm text-gray-500">
-                <p>CNV 结果文件：</p>
-                {files.filter(f => f.name.match(/\.(cnr|cns|bed)$/)).map((f, i) => (
-                  <span key={i} className="inline-block bg-gray-100 px-2 py-1 rounded mr-2 mt-1">{f.name} ({f.size_human})</span>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {activeTab === 'report' && (
-            <div className="card">
-              {files.filter(f => f.name.match(/(report|\.md|\.html)$/i)).map((f, i) => (
-                <div key={i} className="mb-2 flex items-center gap-2">
-                  <FileText size={16} className="text-blue-500" />
-                  <span className="font-mono text-sm">{f.name}</span>
-                  <span className="text-xs text-gray-400">{f.size_human}</span>
+                <div className="p-4 space-y-3">
+                  <div className="flex flex-wrap gap-2">
+                    {csvCandidates.map((f) => (
+                      <button
+                        key={f.name}
+                        className="btn-ghost border border-surface-border"
+                        onClick={() => loadCsv(`${outputDir.replace(/\/$/, "")}/${f.name}`, "de")}
+                      >
+                        <FileText size={13} /> {f.name}
+                      </button>
+                    ))}
+                  </div>
+                  {deRows.length > 0 ? (
+                    <div className="overflow-x-auto rounded-lg border border-surface-border max-h-[420px]">
+                      <table className="w-full">
+                        <thead className="bg-surface-muted sticky top-0">
+                          <tr>
+                            <th className="th">基因</th>
+                            <th className="th">log2FC</th>
+                            <th className="th">p / padj</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-surface-border">
+                          {[...deRows]
+                            .sort((a, b) => Math.abs(b.log2fc) - Math.abs(a.log2fc))
+                            .slice(0, 200)
+                            .map((r, i) => (
+                              <tr key={`${r.gene}-${i}`}>
+                                <td className="td font-mono text-xs">{r.gene}</td>
+                                <td className={`td tabular ${r.log2fc > 0 ? "text-red-600" : "text-blue-600"}`}>
+                                  {r.log2fc.toFixed(2)}
+                                </td>
+                                <td className="td tabular text-ink-muted">
+                                  {Number.isFinite(r.pval) ? r.pval.toExponential(2) : "—"}
+                                </td>
+                              </tr>
+                            ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-ink-faint">选择文件后按 |log2FC| 排序显示前 200 行。</p>
+                  )}
                 </div>
-              ))}
-              {files.filter(f => f.name.match(/(report|\.md|\.html)$/i)).length === 0 && (
-                <p className="text-gray-400 text-center py-12">未找到报告文件</p>
               )}
-            </div>
+            </Card>
+          )}
+
+          {tab === "cnv" && (
+            <Card title="拷贝数" subtitle="从 CNVkit .cnr/.cns 读取">
+              {cnvCandidates.length === 0 ? (
+                <EmptyState title="没有 CNV 结果文件" description="未找到 .cnr / .cns / .bed。" />
+              ) : (
+                <div className="p-4 space-y-3">
+                  <div className="flex flex-wrap gap-2">
+                    {cnvCandidates.map((f) => (
+                      <button
+                        key={f.name}
+                        className="btn-ghost border border-surface-border"
+                        onClick={() => loadCsv(`${outputDir.replace(/\/$/, "")}/${f.name}`, "cnv")}
+                      >
+                        <Table2 size={13} /> {f.name}
+                      </button>
+                    ))}
+                  </div>
+                  {cnvRows.length > 0 ? (
+                    <div className="space-y-1">
+                      {cnvRows.slice(0, 60).map((r, i) => {
+                        const abs = Math.min(Math.abs(r.value), 2);
+                        const pct = (abs / 2) * 50;
+                        return (
+                          <div key={i} className="flex items-center gap-2 text-xs">
+                            <span className="w-16 font-mono text-ink-muted shrink-0">{r.chrom}</span>
+                            <div className="flex-1 h-3 bg-surface-muted rounded relative overflow-hidden">
+                              <div className="absolute inset-y-0 left-1/2 w-px bg-surface-border" />
+                              <div
+                                className={`absolute inset-y-0 ${r.value >= 0 ? "bg-red-500" : "bg-blue-500"}`}
+                                style={
+                                  r.value >= 0
+                                    ? { left: "50%", width: `${pct}%` }
+                                    : { right: "50%", width: `${pct}%` }
+                                }
+                              />
+                            </div>
+                            <span className="w-12 text-right tabular text-ink">{r.value.toFixed(2)}</span>
+                          </div>
+                        );
+                      })}
+                      <p className="pt-2 text-xs text-ink-faint">
+                        显示前 {Math.min(cnvRows.length, 60)} / {cnvRows.length} 段；红=扩增，蓝=缺失。
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-ink-faint">选择文件以加载拷贝数谱。</p>
+                  )}
+                </div>
+              )}
+            </Card>
+          )}
+
+          {tab === "report" && (
+            <Card title="分析报告">
+              {files.filter((f) => /(report|\.md$|\.html$)/i.test(f.name)).length === 0 ? (
+                <EmptyState title="未找到报告文件" description=".md / .html / report* 均未出现在产物目录。" />
+              ) : (
+                <ul className="divide-y divide-surface-border">
+                  {files
+                    .filter((f) => /(report|\.md$|\.html$)/i.test(f.name))
+                    .map((f) => (
+                      <li key={f.name} className="px-5 py-3 flex items-center gap-2">
+                        <FileText size={15} className="text-primary-600 shrink-0" />
+                        <span className="font-mono text-xs text-ink">{f.name}</span>
+                        <span className="flex-1" />
+                        <span className="text-xs text-ink-faint tabular">{f.size_human}</span>
+                      </li>
+                    ))}
+                </ul>
+              )}
+            </Card>
           )}
         </>
-      )}
-
-      {files.length === 0 && !loading && (
-        <div className="card text-center py-12">
-          <BarChart3 size={48} className="mx-auto text-gray-300 mb-4" />
-          <p className="text-gray-500">输入任务 ID 和输出目录查看分析结果</p>
-        </div>
       )}
     </div>
   );
