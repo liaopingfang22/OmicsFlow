@@ -472,3 +472,122 @@ def test_contract_loader_and_cli_agree_on_the_same_directory():
         f"loader reads {loader_dir} but the schemas ship in {shipped_dir}; "
         "a clean install would report UNVALIDATED for every assay"
     )
+
+
+# ---------------------------------------------------------------------------
+# Reproducibility: resume, container provenance, manifest comparison
+#
+# These guard the claim "two runs of the same data can be shown to be the same
+# run". The failure mode to avoid is a comparator that returns identical=True
+# because it never looked at the fields that differ.
+# ---------------------------------------------------------------------------
+
+
+def test_build_command_adds_resume_and_report():
+    from omicsflow.services.nextflow import NextflowService
+
+    svc = NextflowService()
+    plain = svc.build_command("rnaseq_workflow", {}, {}, "r1", resume=False)
+    resumed = svc.build_command("rnaseq_workflow", {}, {}, "r1", resume=True)
+
+    assert "-resume" not in plain
+    assert "-resume" in resumed
+    assert "-with-report" in plain
+
+
+def test_build_command_does_not_duplicate_nf_suffix():
+    """Passing 'x.nf' must not produce 'x.nf.nf'."""
+    from omicsflow.services.nextflow import NextflowService
+
+    svc = NextflowService()
+    argv = svc.build_command("rnaseq_workflow.nf", {}, {}, "r1")
+    assert sum("rnaseq_workflow" in part for part in argv) == 1
+
+
+def test_manifest_records_pipeline_source_digest(tmp_path):
+    from omicsflow.manifest import RunManifest
+
+    wf = tmp_path / "wf.nf"
+    wf.write_text("process A { }", encoding="utf-8")
+
+    m = RunManifest("r1", "demo")
+    m.set_pipeline_source(wf)
+    data = m.finish()
+    assert data["pipeline_source"]["sha256"], "pipeline script digest was not recorded"
+
+
+def test_compare_detects_changed_pipeline_source(tmp_path):
+    """A changed workflow script must make two runs non-identical."""
+    from omicsflow.manifest import RunManifest, compare_manifests
+
+    wf = tmp_path / "wf.nf"
+    wf.write_text("version 1", encoding="utf-8")
+    a = RunManifest("r1", "demo")
+    a.set_pipeline_source(wf)
+    a.set_params({"threads": 8})
+    first = a.finish()
+
+    wf.write_text("version 2", encoding="utf-8")
+    b = RunManifest("r2", "demo")
+    b.set_pipeline_source(wf)
+    b.set_params({"threads": 8})
+    second = b.finish()
+
+    result = compare_manifests(first, second)
+    assert result["identical"] is False
+    assert any(d["field"] == "pipeline_source.sha256" for d in result["differences"])
+
+
+def test_compare_detects_changed_container_image():
+    """Same inputs, different image = different result; must not be 'identical'."""
+    from omicsflow.manifest import RunManifest, compare_manifests
+
+    a = RunManifest("r1", "demo")
+    a.add_container("STAR_ALIGN", "docker://biocontainers/star:2.7.11b--h5ca1c30_1")
+    first = a.finish()
+
+    b = RunManifest("r2", "demo")
+    b.add_container("STAR_ALIGN", "docker://biocontainers/star:2.7.10a--h9ee0642_0")
+    second = b.finish()
+
+    result = compare_manifests(first, second)
+    assert result["identical"] is False
+    assert any("containers.STAR_ALIGN" in d["field"] for d in result["differences"])
+
+
+def test_compare_reports_identical_for_a_true_rerun(tmp_path):
+    """The positive case still works — otherwise the comparator always says 'no'."""
+    from omicsflow.manifest import RunManifest, compare_manifests
+
+    wf = tmp_path / "wf.nf"
+    wf.write_text("process A { }", encoding="utf-8")
+
+    def make(run_id):
+        m = RunManifest(run_id, "demo")
+        m.set_pipeline_source(wf)
+        m.set_params({"threads": 8, "method": "star_salmon"})
+        m.add_container("STAR_ALIGN", "docker://star:2.7.11b")
+        return m.finish()
+
+    result = compare_manifests(make("r1"), make("r2"))
+    assert result["identical"] is True, result["differences"]
+
+
+def test_manifest_cli_exit_code_signals_difference(tmp_path, capsys):
+    """`manifest compare` must exit 1 when runs differ — callers rely on it."""
+    import json as _json
+
+    from omicsflow import cli
+    from omicsflow.manifest import RunManifest
+
+    wf = tmp_path / "wf.nf"
+    wf.write_text("v1", encoding="utf-8")
+    a = RunManifest("r1", "demo"); a.set_pipeline_source(wf); pa = a.finish()
+    (tmp_path / "a.json").write_text(_json.dumps(pa), encoding="utf-8")
+
+    wf.write_text("v2", encoding="utf-8")
+    b = RunManifest("r2", "demo"); b.set_pipeline_source(wf); pb = b.finish()
+    (tmp_path / "b.json").write_text(_json.dumps(pb), encoding="utf-8")
+
+    rc = cli.main(["manifest", "compare", str(tmp_path / "a.json"), str(tmp_path / "b.json")])
+    assert rc == 1, "compare must exit non-zero when the runs differ"

@@ -632,6 +632,7 @@ def cmd_run(args) -> int:
     # -------------------------------------------------------------- launch
     run_id = args.run_id or _new_run_id(args.assay)
     manifest = RunManifest(run_id, args.assay, pipeline_version=entry.get("workflow"))
+    manifest.set_pipeline_source(entry["resolved_path"])
     manifest.set_params(params)
     manifest.set_contract(verdict)
     if rows is not None:
@@ -647,7 +648,7 @@ def cmd_run(args) -> int:
 
     print(f"run {run_id}: {args.assay}")
     if args.dry_run:
-        argv = service.build_command(entry["workflow"], {}, params, run_id)
+        argv = service.build_command(entry["workflow"], {}, params, run_id, resume=args.resume)
         manifest.set_command(argv)
         manifest.note("dry run; Nextflow was not invoked")
         manifest.finish("planned")
@@ -656,7 +657,7 @@ def cmd_run(args) -> int:
         print(f"manifest: {path}")
         return 0
 
-    manifest.set_command(service.build_command(entry["workflow"], {}, params, run_id))
+    manifest.set_command(argv)
     result = asyncio.run(service.run_workflow(entry["workflow"], {}, params, run_id))
 
     status = "completed" if result.get("status") == "completed" else "failed"
@@ -672,6 +673,35 @@ def _new_run_id(assay: str) -> str:
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return f"{assay}-{stamp}"
+
+
+def cmd_manifest(args) -> int:
+    """Inspect or compare run manifests."""
+    from omicsflow.manifest import compare_manifests, read_manifest
+
+    if args.manifest_action == "show":
+        try:
+            data = read_manifest(args.path)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"could not read manifest: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(data, indent=2))
+        return 0
+
+    if args.manifest_action == "compare":
+        try:
+            first = read_manifest(args.first)
+            second = read_manifest(args.second)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"could not read manifest: {exc}", file=sys.stderr)
+            return 2
+        result = compare_manifests(first, second)
+        print(json.dumps(result, indent=2))
+        # Exit 1 when they differ: callers depend on this to mean "not the same
+        # run", which is the whole point of recording a manifest.
+        return 0 if result["identical"] else 1
+
+    raise SystemExit("unknown manifest action")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -742,6 +772,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--json", action="store_true", help="machine-readable output")
     p_pipe.set_defaults(func=cmd_pipeline)
 
+    p_man = sub.add_parser("manifest", help="inspect or compare run manifests")
+    man_sub = p_man.add_subparsers(dest="manifest_action", required=True)
+    m_show = man_sub.add_parser("show")
+    m_show.add_argument("path")
+    m_cmp = man_sub.add_parser("compare", help="did two runs actually run the same thing?")
+    m_cmp.add_argument("first")
+    m_cmp.add_argument("second")
+    p_man.set_defaults(func=cmd_manifest)
+
     p_run = sub.add_parser("run", help="run an assay (validates the contract first)")
     p_run.add_argument("assay")
     p_run.add_argument("--params", default=None, help="JSON file with run parameters")
@@ -753,6 +792,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="validate and write the manifest without invoking Nextflow")
     p_run.add_argument("--force", action="store_true",
                        help="run even when no contract exists for the assay")
+    p_run.add_argument("--resume", action="store_true",
+                       help="reuse Nextflow's cached tasks (-resume); a failed run "
+                            "restarts from the last good task instead of from zero")
     p_run.set_defaults(func=cmd_run)
 
     return parser

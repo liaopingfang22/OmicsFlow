@@ -153,6 +153,10 @@ class RunManifest:
             "params": {},
             "contract": None,
             "tool_versions": {},
+            # Container digests are the part of reproducibility that survives a
+            # tool upgrade: `samtools 1.13` says nothing about which image ran.
+            # Nextflow resolves these at launch; the launcher records them here.
+            "containers": {},
             "environment": {
                 "python": sys.version.split()[0],
                 "platform": platform.platform(),
@@ -182,6 +186,22 @@ class RunManifest:
 
     def add_tool(self, name: str, command: Optional[str] = None) -> None:
         self.data["tool_versions"][name] = tool_version(command or name)
+
+    def add_container(self, process: str, image: str) -> None:
+        """Record the container a process actually ran in."""
+        self.data["containers"][process] = image
+
+    def set_pipeline_source(self, path: str | Path) -> None:
+        """Fingerprint the workflow entry script itself.
+
+        A manifest that pins inputs and tools but not the pipeline code cannot
+        explain why two runs of the same data disagreed: the script may differ.
+        """
+        path = Path(path)
+        self.data["pipeline_source"] = {
+            "path": path.name,
+            "sha256": sha256_file(path) if path.is_file() else None,
+        }
 
     def set_command(self, argv: list[str]) -> None:
         self.data["command"] = " ".join(argv)
@@ -274,10 +294,40 @@ def compare_manifests(a: dict, b: dict) -> dict:
                 {"field": f"tool_versions.{name}", "first": first, "second": second}
             )
 
+    # The workflow script and the container images change the result just as
+    # much as the inputs do. Omitting them made `identical: true` a false
+    # statement about reproducibility.
+    first_src = (a.get("pipeline_source") or {}).get("sha256")
+    second_src = (b.get("pipeline_source") or {}).get("sha256")
+    if first_src != second_src:
+        differences.append(
+            {"field": "pipeline_source.sha256", "first": first_src, "second": second_src}
+        )
+
+    first_containers = a.get("containers") or {}
+    second_containers = b.get("containers") or {}
+    for process in sorted(set(first_containers) | set(second_containers)):
+        if first_containers.get(process) != second_containers.get(process):
+            differences.append(
+                {
+                    "field": f"containers.{process}",
+                    "first": first_containers.get(process),
+                    "second": second_containers.get(process),
+                }
+            )
+
     return {
         "identical": not differences,
         "differences": differences,
-        "compared_fields": ["assay", "pipeline_version", "params", "inputs", "tool_versions"],
+        "compared_fields": [
+            "assay",
+            "pipeline_version",
+            "pipeline_source",
+            "params",
+            "inputs",
+            "tool_versions",
+            "containers",
+        ],
         "ignored_fields": ["run_id", "started_at", "finished_at", "status"],
     }
 

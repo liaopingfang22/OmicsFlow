@@ -72,8 +72,26 @@ class NextflowService:
         exe = self.nextflow_path
         return bool(exe) and (Path(exe).exists() or shutil.which(exe) is not None)
 
-    def build_command(self, workflow_name: str, input_files: dict, params: dict, run_id: str) -> list[str]:
-        """Build the argv for a run. Pure function — easy to unit test."""
+    def build_command(
+        self,
+        workflow_name: str,
+        input_files: dict,
+        params: dict,
+        run_id: str,
+        *,
+        resume: bool = False,
+        report: bool = True,
+    ) -> list[str]:
+        """Build the argv for a run. Pure function — easy to unit test.
+
+        ``resume`` maps to Nextflow's ``-resume``: reuse cached tasks whose
+        inputs and script are unchanged, which is what makes a failed 40-hour
+        run restartable instead of restarting from zero.
+
+        ``report`` writes the execution HTML report. Nextflow's own report
+        already records per-task resources, timings and exit codes, so relying
+        on it beats re-implementing execution accounting.
+        """
         # Accept both "rnaseq_workflow" and "rnaseq_workflow.nf": the catalog
         # stores full filenames while older call sites pass bare stems.
         name = workflow_name[:-3] if workflow_name.endswith(".nf") else workflow_name
@@ -90,6 +108,11 @@ class NextflowService:
             "-name",
             str(run_id),
         ]
+
+        if resume:
+            cmd.append("-resume")
+        if report:
+            cmd.extend(["-with-report", "report.html"])
 
         settings = get_settings()
         if settings.singularity_enabled:
