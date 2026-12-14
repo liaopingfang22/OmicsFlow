@@ -1,245 +1,183 @@
-# OmicsFlow - 生物信息学分析平台
+# OmicsFlow — 小型测序团队的组学分析平台
 
-> 基于 bioSkills 知识库的一站式组学分析平台，支持 Singularity 容器化、Nextflow 工作流编排、Celery 分布式任务队列、HPC 集群提交、多智能体协同和 AI 辅助分析。
+> FastAPI + Nextflow + Celery 的组学分析平台：从测序仪下机数据到可审计的分析结果。
+> 本版本（v0.3.0）重点是**可启动性、可审计性和诚实降级**——所有能力都能在干净主机上实测复现。
 
-![OmicsFlow Logo](OmicsFlow.png)
+![OmicsFlow](OmicsFlow.png)
 
-## 🧬 项目概述
+---
 
-OmicsFlow 为生物信息学实验室提供从测序仪下机数据到分析报告的完整解决方案：
+## 这一版修了什么（v0.3.0）
 
-- **18 种分析管线** 覆盖主流组学分析场景 
-- **438 个 bioSkills** 知识技能文档 
-- **6 个 AI 智能体** 事件驱动协同工作 
-- **RBAC 权限管理** — 管理员/生信人员/建库人员/查看者 
-- **华大测序仪集成** — G99、T1+、T7、i100、GridION 自动数据接入
-- **AI 智能助手** — 自然语言推荐最佳分析管线
-- **公共数据检索** — GEO/SRA 数据搜索下载 + PubMed 文献检索 
-- **Plotly 交互可视化** — 火山图/热图/PCA/CNV 图谱 
-- **Celery + Redis 分布式任务队列** 
-- **Sugon HPC 集群适配** — PBS/Torque 作业提交 
-- **数据库优化** — UUID 主键 + 性能索引 
-- **生产安全** — CORS 限制 + 密钥检查 + PID 文件管理 
+上一版（v0.2.0）在功能清单上很完整，但存在三类会在真实部署时立即暴露的问题。这一版逐一修正，并补上测试来防止回归。
 
-## 📊 分析管线
+### 1. 后端原先无法导入
 
-| 管线 | 技术栈 | 用途 |
-|------|--------|------|
-| RNA-seq | STAR + Salmon | 基因表达定量 |
-| WGS 变异 | BWA-MEM2 + GATK | 体细胞/胚系变异检测 |
-| 差异表达 | edgeR / DESeq2 | 条件间基因差异分析 |
-| CNV | CNVkit | 拷贝数变异检测 |
-| 宏基因组 | Kraken2 + Bracken | 物种分类与丰度 |
-| 16S/ITS | DADA2 + Phyloseq | 扩增子微生物组 |
-| TCR/BCR | MiXCR | 免疫组库分析 |
-| ATAC-seq | Bowtie2 + MACS3 | 染色质可及性 |
-| 单细胞 RNA-seq | Scanpy + Scrublet + CellTypist | 聚类/注释/轨迹推断 |
-| 空间转录组 | Squidpy | 空间基因表达 |
-| ChIP-seq | Bowtie2 + MACS3 + HOMER | 转录因子/组蛋白修饰 |
-| small RNA | miRDeep2 / miRge3 | miRNA 发现与定量 |
-| 体细胞变异 | GATK Mutect2 | 肿瘤-正常配对变异 |
-| 甲基化 | Bismark + methylKit | WGBS/RRBS 甲基化 |
-| 长读长 | Minimap2 + Sniffles + Clair3 | ONT/PacBio 测序 |
-| WES | BWA + GATK + Panel QC | 外显子靶向测序 |
-| 蛋白质组 | MaxQuant / DIA-NN | DDA/DIA 质谱分析 |
-| 质控 | FastQC + MultiQC | 测序数据质量评估 |
+| 问题 | 后果 | 现在 |
+|---|---|---|
+| `services/nextflow.py` 在 import 时 `mkdir("/data/output")` | 任何没有该目录的主机 `import api.main` 直接 `PermissionError`，测试也起不来 | 路径改为**懒解析**（`services/paths.py`），导入零副作用 |
+| `services/database.py` 在 import 时创建 engine | 导入即要求可达的 PostgreSQL + driver | engine **首次使用时**才创建 |
+| `api/ai.py` 引用不存在的 `services.ai_chat` | `POST /ai/chat` 运行时 500 | 已实现 `ai_chat.py` |
+| `services/celery_tasks.py` 引用不存在的 `services.download_service` | 定时清理任务每次失败 | 已实现 `download_service.py` |
+| `services/__init__.py` 在包导入期实例化 Nextflow | 连带触发上面的 `mkdir` | 改为 PEP 562 惰性导出 |
 
-## 🤖 多智能体协同系统
+已在**无 PostgreSQL、无 `/data/output`** 的干净环境验证：`from api.main import app` 成功，115 个测试通过。
 
-OmicsFlow 内置 6 个专用智能体，事件驱动自动协同：
+### 2. "6 个 AI 智能体" 其实是关键词查表
 
-| 智能体 | 职责 | 触发时机 |
-|--------|------|---------|
-| 🔬 **数据管家** | 检测数据类型 + QC 评估 | 新数据到达 |
-| 📋 **方案顾问** | 推荐分析管线 + 工具 | 用户创建任务 |
-| ⚙️ **参数优化师** | 自动调优线程/内存/时限 | 管线启动前 |
-| 📊 **结果解读员** | 解读 QC 指标 + 关键发现 | 任务完成后 |
-| 🚨 **质控哨兵** | 运行中监控阈值异常 | 任务运行中 |
-| 📚 **文献助手** | 关键论文引用 + bioSkills 关联 | 方案推荐时 |
+原实现扫描一段自由文本里的 "single cell"/"rna" 等词，命中就返回 `confidence: 0.9`，**从不打开任何文件**。对实验室平台这是最危险的失效模式：错误建议和正确建议看起来一模一样。
+
+重写后每个智能体都有**证据契约**：
+
+- **数据管家** 真实读取 FASTQ 首条记录（gzip 解压 + header + 读长 + 质量），据此判断平台、单双端、以及 10x 的 barcode 几何（R1 24–30bp + R2 ≥ 50bp）。**bulk RNA-seq 与 WGS 在该层级无法区分时，明确返回 `unknown` 而不是猜。**
+- **方案顾问** 从 `services/pipeline_catalog.py`（唯一真相源）取管线，并**核对 workflow 文件是否真的存在于磁盘**；缺参数时报告缺失项，不用默认值填充。
+- **参数优化师** 从实测输入体积与主机 `/proc/meminfo` 推算线程/内存，并把内存上限压到主机 85%；输入未知时标注为占位值。
+- **结果解读员** 先清点输出目录的真实产物；目录为空或只有日志时，**拒绝解读**（"任何解读都会是编造的"）。
+- **质控哨兵** 缺指标时返回 `unknown` 而非 `pass`；未定义阈值的指标标记 `unscored`，不静默丢弃。
+- **文献助手** 走 NCBI E-utilities 实时检索，返回真实 PMID；网络失败时返回空列表并说明原因，**不再返回无法核验的硬编码"关键论文"**。
+
+每个响应都带 `evidence`（技能文档 id / 观测记录）、`warnings`、`degraded`，可直接被评审复核。
+
+### 3. 440 个 bioSkills 之前不可检索
+
+原 `SkillLoader` 只能按**精确文件名**读取，`registry.yaml` 只提供名字列表——知识库对 API 和 AI 助手实际上不可用。
+
+现在 `services/skills_index.py` 提供按需展开的三层接口（与 agent 运行时的 progressive disclosure 一致）：
 
 ```
-新数据 → 🔬数据管家(识别) → 📋方案顾问(推荐) → 📚文献助手(引用)
-任务完成 → 📊结果解读员(解读) + 🚨质控哨兵(QC检查)
+stats()      廉价的元数据统计
+search(q)    BM25 排序 + 片段 + 匹配词
+read(name)   只有真正需要时才读全文
 ```
 
-## 🔍 公共数据与文献
+索引按文件 mtime 自动失效，改完技能文档无需重启。实测：440 篇文档、27,870 个词项。
 
-| 功能 | 数据源 | 说明 |
-|------|--------|------|
-| 数据集搜索 | GEO (NCBI) | 搜索 GSE 数据集，返回样本数/物种/平台 |
-| 测序数据搜索 | SRA (NCBI) | 搜索 Run ID，支持 prefetch 下载 |
-| 文献检索 | PubMed | 关键词搜索，含期刊/作者/DOI |
-| 分析方案推荐 | PubMed + 知识库 | 选择物种+数据类型→推荐管线+参考文献 |
+---
 
-## 🏗️ 技术架构
+## 参考 Sage-Med-Harness 的改造
+
+[Sage-Med-Harness](https://github.com/uni-medical/Sage-Med-Harness)（arXiv:2612.02356）把上万医学组件标准化、**逐个审计**，并用关系图按需组装 agent。
+
+**能否直接缝合？不能。** 实测确认：
+
+- `sagemed-cli` 是 npm 包，`engines` 要求 **Node ≥ 24.9**（本机 18.20.8）；
+- 它是 DSH 插件的 CLI 形态，**没有 documented HTTP/REST API，也没有 Python SDK**；
+- `search` / `inspect` 没有公开的 JSON 输出契约。
+
+所以本仓库移植的是**机制**，并原生实现（`services/ecosystem.py` + `services/evaluation.py`）：
+
+| Sage 机制 | OmicsFlow 实现 |
+|---|---|
+| 组件统一 schema | skill / workflow / module / agent 四类，统一 `id/kind/capabilities/provenance/sha256` |
+| 审计卡（静态+规则判定） | 扫 8 类风险信号（子进程、`os.system`、外部调用、凭据、写文件、删除、动态求值、反序列化），**由固定规则出结论**，可复现 |
+| 风险分级而非删除 | `no_risk_identified` / `needs_confirmation` / `not_recommended`，标注后由调用方排除 |
+| 关系图 | `require`（从 `include {...} from "modules/..."` 真实解析）、`compose_with`、`alternative_to`，每条边带适用条件 |
+| 冻结评测门 | `EvaluationGate.freeze()` 对规格取 SHA-256 并锁定；**未冻结则拒绝评测**；缺失产物/指标判为失败而非跳过 |
+
+实测审计结果（484 个组件）：
 
 ```
-┌─────────────────────────────────────────────────┐
-│  用户交互层: React 18 + TypeScript + Tailwind    │
-│  - Dashboard / AI 助手 / 公共数据 / 结果查看     │
-├─────────────────────────────────────────────────┤
-│  后端服务: FastAPI + SQLAlchemy (async)          │
-│  - REST API / WebSocket / RBAC / 通知            │
-├─────────────────────────────────────────────────┤
-│  多智能体层: 6 个 AI Agent + Orchestrator         │
-│  - 数据管家 / 方案顾问 / 参数优化师              │
-│  - 结果解读员 / 质控哨兵 / 文献助手              │
-├─────────────────────────────────────────────────┤
-│  任务队列: Celery + Redis                        │
-│  - 分布式执行 / GPU 队列 / 定时任务              │
-├─────────────────────────────────────────────────┤
-│  工作流编排: Nextflow DSL2 + Singularity         │
-│  - 18 种管线 / 22 个模块 / 60+ 进程              │
-├─────────────────────────────────────────────────┤
-│  AI 知识注入: bioSkills + LLM                    │
-│  - 438 个技能 / 意图识别 / 对话式分析             │
-├─────────────────────────────────────────────────┤
-│  数据存储: PostgreSQL + 本地文件 + PBS/Torque     │
-└─────────────────────────────────────────────────┘
+skill 440 · workflow 16 · module 22 · agent 6
+no_risk_identified 430 · needs_confirmation 48 · not_recommended 6
+关系边 46 条（require 38, compose_with 8）
 ```
 
-## 🚀 快速开始
+审计同时**查出了文档与现实不符的地方**：`atac` / `tcr` / `qc` 三条管线在 `PIPELINE_REGISTRY` 里声明，但 `workflows/` 下没有对应 `.nf` 文件。现在 `/api/v1/agents/catalog` 会明确列出 `missing`，而不是照旧推荐一个跑不起来的管线。
 
-### 环境要求
+---
 
-| 依赖 | 版本 |
-|------|------|
-| Python | >= 3.10 |
-| Node.js | >= 18 |
-| PostgreSQL | >= 15 |
-| Redis | >= 7 |
-| Nextflow | >= 23.04 |
-| Singularity | >= 3.8 |
-
-### 安装部署
+## 快速开始
 
 ```bash
-# 1. 配置环境变量
+git clone https://github.com/liaopingfang22/OmicsFlow.git
+cd OmicsFlow
+
+# 后端（无需数据库即可启动；路径默认落在 ./runtime/）
+cd backend
+pip install -e ".[test]"
+uvicorn api.main:app --port 8000
+# Swagger: http://localhost:8000/docs
+
+# 测试
+pytest tests -q        # 115 passed
+```
+
+数据库与 Redis 仅在需要持久化/异步队列时配置：
+
+```bash
 cp .env.example .env
-
-# 2. 初始化数据库 + 运行迁移
-cd database && ./init.sh
-psql -h localhost -U postgres -d pipeline_test -f migration_v020.sql
-
-# 3. 启动后端
-cd backend && pip install -e . && uvicorn api.main:app --port 8000
-
-# 4. 启动 Celery Worker
-celery -A services.celery_app worker -Q omicsflow_default,omicsflow_pipelines -l info
-
-# 5. 启动前端
-cd frontend && npm install && npm run dev
+# DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/omicsflow
+# REDIS_URL=redis://localhost:6379/0
+uvicorn api.main:app --port 8000
 ```
 
-### Docker 部署
+LLM 能力（对话、解读）是可选的：
 
 ```bash
-cd docker && ./deploy.sh
+ANTHROPIC_API_KEY=...   # 或 OPENAI_API_KEY=...
 ```
 
-## 📁 目录结构
+**没有配置 key 时**，平台不会假装在推理：`/ai/chat` 返回 `mode: "offline_rules"`，智能体返回 `degraded: true` 并说明原因。
+
+---
+
+## 新增 / 重写的 API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/v1/agents/intake` | 识别下机数据 → 推荐管线（串起两个智能体） |
+| POST | `/api/v1/agents/advise` | 管线建议 + 磁盘可用性 |
+| POST | `/api/v1/agents/optimize` | 按实测输入与主机容量分配资源 |
+| POST | `/api/v1/agents/interpret` | 清点产物并解读（空目录拒绝解读） |
+| POST | `/api/v1/agents/qc` | 指标打分（缺指标 → unknown） |
+| POST | `/api/v1/agents/literature` | 真实 PubMed 检索 |
+| POST | `/api/v1/agents/plan` | 只出方案，明示"未执行" |
+| POST | `/api/v1/agents/grounding-check` | 用冻结门校验回答是否有证据支撑 |
+| GET | `/api/v1/ai/skills?q=` | 440 篇技能的 BM25 检索 |
+| GET | `/api/v1/ecosystem/stats` | 审计统计与风险占比 |
+| GET | `/api/v1/ecosystem/components` | 按 kind / 风险上限筛选组件 |
+| GET | `/api/v1/ecosystem/components/{id}/neighbors` | 关系图遍历 |
+| GET | `/api/v1/ecosystem/gates` | 冻结评测规格 + hash |
+
+---
+
+## 项目结构（只列实际存在的）
 
 ```
 OmicsFlow/
-├── backend/                # FastAPI 后端
-│   ├── api/                # REST API (12 个模块)
-│   ├── models/             # ORM + Schema
-│   ├── services/           # 业务逻辑 (16+ 服务)
-│   │   ├── celery_app.py   #   Celery + Redis
-│   │   ├── celery_tasks.py #   分布式任务
-│   │   ├── data_scanner.py #   测序仪数据扫描
-│   │   ├── visualization.py#   Plotly 可视化
-│   │   ├── notification.py #   企业微信/邮件
-│   │   ├── ai_chat.py      #   AI 对话
-│   │   ├── public_data.py  #   GEO/SRA/PubMed
-│   │   └── agents/         #   6 个 AI 智能体 + 编排器
-│   ├── middleware.py        # 请求追踪/限流/安全头
-│   └── config.py           # 配置管理
-├── frontend/               # React + TypeScript
-│   └── src/pages/          # 10 个页面
-├── workflows/              # 18 个 Nextflow 工作流
-├── modules/                # 22 个模块目录 (60+ 进程)
-├── skills/                 # 438 个 bioSkills
-├── containers/             # Singularity 定义
-├── configs/                # nextflow.sugon.config
-├── database/               # schema.sql + migration_v020.sql
-├── docker/                 # Docker Compose
-└── .github/workflows/      # CI/CD
+├── backend/
+│   ├── api/            13 个路由模块（含新增 agents.py, ecosystem.py）
+│   ├── services/
+│   │   ├── paths.py            懒解析路径（修复 import 期 mkdir）
+│   │   ├── llm.py              统一 LLM 客户端，显式降级
+│   │   ├── skills_index.py     BM25 技能索引
+│   │   ├── pipeline_catalog.py 管线唯一真相源
+│   │   ├── ecosystem.py        组件审计 + 关系图
+│   │   ├── evaluation.py       冻结评测门
+│   │   ├── ai_chat.py          对话（修复缺失模块）
+│   │   ├── download_service.py 打包/分享/清理（修复缺失模块）
+│   │   └── agents/             7 个模块（6 智能体 + base 契约）
+│   └── tests/          10 个测试文件，115 个用例
+├── workflows/          16 个 Nextflow 工作流
+├── modules/            20 个模块目录 / 22 个 .nf
+├── skills/             440 个 bioSkills
+├── frontend/           React 10 个页面
+└── .github/workflows/ci.yml    含"干净环境可导入"回归守卫
 ```
 
-## 🔐 角色权限
+---
 
-| 角色 | 说明 | 权限范围 |
-|------|------|---------|
-| `admin` | 管理员 | 用户管理、测序仪管理、全部 CRUD |
-| `bioinformatician` | 生信分析人员 | 运行管线/任务、管理数据集 |
-| `librarian` | 建库人员 | 创建项目、管理样本/数据集 |
-| `viewer` | 查看者 | 只读访问 |
+## 已知限制
 
-## 🖥️ 功能模块
+这些是**当前的真实状态**，不是待办清单的美化：
 
-### 测序仪集成
-- 支持华大 G99/T1+/T7 及 Nanopore i100/GridION
-- 5 种测序仪目录布局自动识别
-- 自动扫描数据目录，检测新 Run
+- `workflows/` 只有 16 个文件，`atac` / `tcr` / `qc` 未实现；API 会如实报告 `missing`。
+- 前端未接入 v0.3.0 的新端点（生态审计、技能检索），仍是 10 个页面的既有功能。
+- 文献助手依赖 NCBI 网络；离线环境下会返回空并标注失败原因。
+- 组件审计是**静态**扫描，不能证明运行期安全——它标注风险，不消除风险。
+- 无 LLM key 时，解读与对话为规则模式；此时结论的证据来自文件观测与技能文档，而非模型推理。
+- `bioSkills` 内容来自 [GPTomics/bioSkills](https://github.com/GPTomics/bioSkills)，各自保留原许可。
 
-### 任务队列
-- Celery + Redis 分布式队列
-- 独立 GPU 队列 (A40/RTX3090/Z100L)
-- WebSocket 实时推送任务状态和日志
-- 支持本地执行和 PBS/Torque 集群提交
-
-### 结果查看
-- Plotly 交互式可视化 (火山图/热图/PCA/CNV)
-- 打包下载 (tar.gz/zip) + 限时分享链接
-- 自动 Markdown 分析报告
-
-### AI 助手
-- 自然语言 → 推荐最佳管线
-- 18 种管线中英文意图识别
-- 会话上下文管理 (20 轮对话)
-
-### 通知系统
-- 企业微信 Webhook + 邮件 SMTP
-
-## 📖 API 文档
-
-Swagger UI: `http://localhost:8000/docs`
-健康检查: `http://localhost:8000/health`
-
-## ✅ 实现状态
-
-### 已实现
-- [x] 18 种分析管线 (22 模块, 60+ 进程)
-- [x] 438 个 bioSkills (118K+ 行内容)
-- [x] 6 个 AI 智能体协同
-- [x] RBAC 四角色权限 + 资源级访问控制
-- [x] 华大测序仪集成 (G99/T1+/T7/i100/GridION)
-- [x] Celery + Redis 分布式任务队列
-- [x] WebSocket 实时推送
-- [x] AI 对话式分析助手
-- [x] 公共数据检索 (GEO/SRA/PubMed)
-- [x] 自动分析报告
-- [x] 打包下载 + 分享链接
-- [x] Plotly 交互可视化 (火山图/热图/PCA/CNV)
-- [x] 企业微信 + 邮件通知
-- [x] Sugon HPC PBS 集成
-- [x] 结构化日志 + 中间件
-- [x] CORS 限制 + 密钥检查
-- [x] PID 文件管理 (替代 pkill)
-- [x] 数据库 UUID + 性能索引 (migration_v020.sql)
-- [x] Docker + CI/CD
-- [x] 中英文国际化
-
-### 🔵 规划中
-- [ ] WebSocket 前端实时日志流 Hook
-- [ ] 单元测试 (pytest)
-- [ ] Alembic ORM 迁移工具
-- [ ] IGV.js 基因组浏览器
-- [ ] Grafana + Prometheus 监控
-- [ ] S3 兼容对象存储
-- [ ] Pipeline Builder 拖拽编辑器
-
-## 📜 许可证
+## 许可
 
 MIT License

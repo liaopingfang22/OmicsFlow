@@ -91,3 +91,6 @@ results/
 # Test data
 test_data/*.rds
 test_data/*.rds
+
+# Runtime output (created lazily by services/paths.py)
+runtime/

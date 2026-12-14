@@ -1,62 +1,156 @@
+"""Agent orchestrator.
+
+The orchestrator now threads *observations* between agents instead of calling
+each one with static defaults. Two rules it enforces:
+
+1. A downstream agent never receives a fabricated upstream result. If the data
+   steward could not identify the assay, the advisor is told the assay is
+   unknown rather than being handed "rnaseq" (which the old code did via
+   ``metadata.get("organism", "Homo sapiens")`` style defaults).
+2. Each stage contributes its own warnings and evidence to one trace, so a
+   reviewer can see which conclusion rested on which observation.
+
+``full_analysis_plan`` returns a plan; it never claims anything ran.
 """
-Agent Orchestrator - Coordinates all 6 agents for end-to-end automation.
-Event-driven: triggers agents based on system events.
-"""
+from __future__ import annotations
+
 import logging
+import time
+from typing import Optional
+
 from services.agents.data_steward import data_steward
-from services.agents.pipeline_advisor import pipeline_advisor
-from services.agents.param_optimizer import param_optimizer
-from services.agents.results_interpreter import results_interpreter
-from services.agents.qc_sentinel import qc_sentinel
 from services.agents.literature_agent import literature_agent
+from services.agents.param_optimizer import param_optimizer
+from services.agents.pipeline_advisor import pipeline_advisor
+from services.agents.qc_sentinel import qc_sentinel
+from services.agents.results_interpreter import results_interpreter
 
 logger = logging.getLogger("omicsflow.orchestrator")
 
 
 class AgentOrchestrator:
-    """Coordinates multi-agent workflows."""
+    """Coordinates the specialised agents across the task lifecycle."""
 
-    async def on_new_data(self, fastq_files: list, metadata: dict = None) -> dict:
-        """Event: New sequencing data detected. Data Steward + Pipeline Advisor."""
+    async def on_new_data(
+        self,
+        fastq_files: list,
+        metadata: Optional[dict] = None,
+        include_literature: bool = True,
+    ) -> dict:
+        """Intake: identify the data, then advise a pipeline from that identity."""
+        started = time.time()
         analysis = await data_steward.analyze(fastq_files, metadata)
-        advice = await pipeline_advisor.recommend(analysis["data_type"], organism=metadata.get("organism", "Homo sapiens") if metadata else "Homo sapiens")
-        refs = await literature_agent.get_references(analysis["data_type"])
-        return {"event": "new_data", "data_analysis": analysis, "pipeline_recommendation": advice, "literature": refs}
 
-    async def on_task_start(self, pipeline_type: str, data_info: dict) -> dict:
-        """Event: Task about to execute. Parameter Optimizer."""
-        optimized = await param_optimizer.optimize(pipeline_type, data_info)
-        return {"event": "task_start", "optimized_params": optimized}
+        assay = analysis["data"].get("assay", "unknown")
+        advice = await pipeline_advisor.recommend(
+            assay,
+            organism=(metadata or {}).get("organism"),
+            paired_end=analysis["data"].get("paired_end"),
+        )
 
-    async def on_task_complete(self, task_id: str, pipeline_type: str, output_dir: str) -> dict:
-        """Event: Task completed. Results Interpreter + QC Sentinel."""
-        interpretation = await results_interpreter.interpret(task_id, pipeline_type, output_dir)
-        qc = await qc_sentinel.check_task(task_id, pipeline_type, output_dir)
-        return {"event": "task_complete", "interpretation": interpretation, "qc_check": qc}
+        literature = None
+        if include_literature and assay != "unknown":
+            literature = await literature_agent.get_references(assay)
 
-    async def full_analysis_plan(self, data_type: str, organism: str, question: str = "") -> dict:
-        """Full planning pipeline: all agents collaborate."""
-        advice = await pipeline_advisor.recommend(data_type, question, organism)
-        params = await param_optimizer.optimize(data_type, {"sample_count": 1, "total_size_gb": 50})
-        refs = await literature_agent.get_references(data_type)
-        return {"pipeline": advice, "parameters": params, "literature": refs, "workflow": self._describe_workflow(data_type)}
-
-    def _describe_workflow(self, data_type: str) -> str:
-        workflows = {
-            "rnaseq": "FastQC → Trim Galore → STAR → Salmon → MultiQC → DESeq2",
-            "wgs": "FastQC → Trim → BWA-MEM2 → MarkDuplicates → HaplotypeCaller → VariantFiltration",
-            "amplicon": "DADA2 Filter → Learn Errors → Denoise → ASV Table → SILVA → Phyloseq",
-            "tcr": "MiXCR Align → Assemble → Export Clonotypes → Diversity",
-            "atac": "FastQC → Bowtie2 → Remove Duplicates → Filter chrM → MACS3 → FRiP",
-            "chipseq": "FastQC → Bowtie2 → MACS3 → ChIPseeker → HOMER",
-            "metagenomics": "FastQC → Kraken2 → Bracken → Merge Reports",
-            "somatic": "Mutect2 → LearnReadOrientation → FilterMutectCalls",
-            "methylation": "Bismark Align → Deduplicate → Methylation Extract → methylKit DMR",
-            "longread": "Minimap2 → Sniffles SV → Clair3 Variants",
-            "wes": "FastQC → BWA → GATK → Panel Coverage QC",
-            "proteomics": "MaxQuant / DIA-NN",
+        trace = self._trace(
+            [
+                ("data_steward", analysis),
+                ("pipeline_advisor", advice),
+                *([("literature_agent", literature)] if literature else []),
+            ],
+            started,
+        )
+        return {
+            "event": "new_data",
+            "assay": assay,
+            "data_analysis": analysis,
+            "pipeline_recommendation": advice,
+            "literature": literature,
+            "trace": trace,
         }
-        return workflows.get(data_type, "FastQC → Analysis → Report")
+
+    async def on_task_start(self, assay: str, data_info: Optional[dict] = None) -> dict:
+        """Sizing: derive resources from measured inputs and host capacity."""
+        started = time.time()
+        optimized = await param_optimizer.optimize(assay, data_info or {})
+        return {
+            "event": "task_start",
+            "assay": assay,
+            "optimized_params": optimized,
+            "trace": self._trace([("param_optimizer", optimized)], started),
+        }
+
+    async def on_task_complete(
+        self,
+        task_id: str,
+        assay: str,
+        output_dir: Optional[str],
+        question: str = "",
+    ) -> dict:
+        """Review: interpret artifacts and evaluate observed QC."""
+        started = time.time()
+        interpretation = await results_interpreter.interpret(task_id, assay, output_dir, question)
+        qc = await qc_sentinel.check_task(task_id, assay, output_dir)
+
+        # If QC found no metrics, say so once at the top level as well.
+        blocked = qc.get("data", {}).get("verdict") in (None, "unknown")
+
+        return {
+            "event": "task_complete",
+            "task_id": task_id,
+            "assay": assay,
+            "interpretation": interpretation,
+            "qc_check": qc,
+            "qc_unavailable": blocked,
+            "trace": self._trace(
+                [("results_interpreter", interpretation), ("qc_sentinel", qc)], started
+            ),
+        }
+
+    async def full_analysis_plan(
+        self,
+        assay: str,
+        organism: Optional[str] = None,
+        question: str = "",
+        data_info: Optional[dict] = None,
+        include_literature: bool = False,
+    ) -> dict:
+        """A plan only: pipeline + sizing + (optionally) references."""
+        started = time.time()
+        advice = await pipeline_advisor.recommend(assay, organism=organism, question=question)
+        params = await param_optimizer.optimize(assay, data_info or {})
+        literature = (
+            await literature_agent.get_references(assay) if include_literature else None
+        )
+
+        stages = [("pipeline_advisor", advice), ("param_optimizer", params)]
+        if literature:
+            stages.append(("literature_agent", literature))
+
+        return {
+            "assay": assay,
+            "organism": organism,
+            "pipeline": advice,
+            "resources": params,
+            "literature": literature,
+            "is_plan": True,
+            "note": "This is a recommendation. No pipeline was executed and no result is implied.",
+            "trace": self._trace(stages, started),
+        }
+
+    @staticmethod
+    def _trace(stages: list[tuple[str, dict]], started: float) -> dict:
+        degraded = [name for name, payload in stages if payload.get("degraded")]
+        warnings = [
+            f"{name}: {w}" for name, payload in stages for w in payload.get("warnings", []) or []
+        ]
+        return {
+            "stages": [name for name, _ in stages],
+            "degraded_stages": degraded,
+            "warnings": warnings,
+            "elapsed_seconds": round(time.time() - started, 3),
+            "all_degraded_free": not degraded,
+        }
 
 
 orchestrator = AgentOrchestrator()

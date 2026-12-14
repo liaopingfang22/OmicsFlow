@@ -16,12 +16,15 @@ class Settings(BaseSettings):
     
     redis_url: str = "redis://localhost:6379/0"
     
-    nextflow_path: str = "/opt/omicsflow/bin/nextflow"
-    workflow_dir: str = "/public/xalab/liaopingfang/pipeline_test/OmicsFlow/workflows"
-    output_dir: str = "/data/output"
-    storage_path: str = "/data/storage"
-    
-    singularity_cache: str = "/data/singularity"
+    # Paths. Relative values resolve against the repository root (see
+    # services/paths.py), so a fresh clone works without editing .env.
+    nextflow_path: str = "nextflow"
+    workflow_dir: str = "workflows"
+    output_dir: str = "runtime/output"
+    storage_path: str = "runtime/storage"
+    skills_dir: str = "skills"
+
+    singularity_cache: str = "runtime/singularity"
     singularity_enabled: bool = True
     
     secret_key: str = "dev-secret-key-change-in-production"
@@ -31,6 +34,7 @@ class Settings(BaseSettings):
     
     openai_api_key: str | None = None
     anthropic_api_key: str | None = None
+    ncbi_api_key: str | None = None
     
     max_upload_size: int = 10 * 1024 * 1024 * 1024
 

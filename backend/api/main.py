@@ -42,7 +42,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     description="BioSkills Based Bioinformatics Analysis Platform API",
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
