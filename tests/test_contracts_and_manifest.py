@@ -393,3 +393,48 @@ def test_every_available_pipeline_has_a_readable_contract():
         assert isinstance(contract.has_any_schema, bool)
         if contract.has_any_schema:
             assert contract.source, "a loaded contract must name its source file"
+
+
+# ---------------------------------------------------------------------------
+# Default-path resolution
+#
+# Every other test here passes ``contracts_dir=`` explicitly. That let a real
+# bug through: the shipped schemas live under the *package* (they are published
+# specifications, not downloaded content), but ``assets_dir()`` pointed at
+# ``$HOME``, so a clean install loaded zero contracts and the CLI reported
+# ``UNVALIDATED`` for every assay. These tests deliberately do not pass
+# ``contracts_dir`` so the shipped location is what gets exercised.
+# ---------------------------------------------------------------------------
+
+
+def test_shipped_contract_loads_without_explicit_dir():
+    """The bundled rnaseq contract must be discoverable by default."""
+    contract = PipelineContract.load("rnaseq")
+    assert contract is not None, (
+        "rnaseq contract not found on the default path; a clean install would "
+        "report UNVALIDATED for every assay"
+    )
+    # ``required`` is derived during validation, not stored as an attribute:
+    # validating an empty parameter set must therefore complain about every
+    # mandatory input rather than silently passing.
+    result = contract.validate_all({}, None)
+    assert result["status"] == "invalid", (
+        "shipped rnaseq contract accepted an empty parameter set"
+    )
+    assert len(result["problems"]) >= 5, (
+        f"expected the 5 mandatory rnaseq inputs, got {len(result['problems'])}"
+    )
+
+
+def test_shipped_contracts_cover_every_available_workflow():
+    """Every assay with a workflow on disk must also have a contract."""
+    from omicsflow.services.pipeline_catalog import list_pipelines
+
+    data = list_pipelines()
+    missing = []
+    for entry in data["pipelines"]:
+        if not entry["available"]:
+            continue
+        if PipelineContract.load(entry["assay"]) is None:
+            missing.append(entry["assay"])
+    assert not missing, f"available pipelines with no contract: {missing}"

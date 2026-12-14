@@ -71,6 +71,34 @@ class TestPaths:
         assert wf, "no workflows bundled"
         assert mods, "no modules bundled"
 
+    def test_bundled_contracts_are_present(self):
+        """The wheel must carry the JSON schemas for the same reason.
+
+        These are published specifications, so they ship with the package. A
+        wheel that omits them makes ``pipeline validate`` answer UNVALIDATED for
+        every assay on a clean install while the source tree still passes — the
+        exact gap that unit tests passing ``contracts_dir=`` never caught.
+        """
+        from omicsflow import paths
+
+        schemas = list((paths.bundled_assets() / "contracts").glob("*.json"))
+        assert schemas, "no contract schemas bundled"
+
+        # Count against what actually ships, not a hard-coded number: every
+        # assay with a workflow on disk must have a params schema.
+        from omicsflow.services.pipeline_catalog import list_pipelines
+
+        available = [e["assay"] for e in list_pipelines()["pipelines"] if e["available"]]
+        names = {p.name for p in schemas}
+        absent = [a for a in available if f"{a}.params.schema.json" not in names]
+        assert not absent, f"available pipelines with no bundled schema: {absent}"
+
+        # And they must be reachable through the loader's own default path.
+        from omicsflow.contracts import PipelineContract
+
+        contract = PipelineContract.load("rnaseq")
+        assert contract is not None, "shipped rnaseq contract not on the default path"
+
 
 # --------------------------------------------------------------------------
 # config
