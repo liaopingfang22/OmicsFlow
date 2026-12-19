@@ -8,6 +8,12 @@ export interface Task {
   progress: number;
   started_at?: string | null;
   outcome_unconfirmed?: boolean;
+  // Mirrors backend TaskResponse (src/omicsflow/models/schemas.py).
+  pipeline_id?: string | null;
+  dataset_id?: string | null;
+  error_message?: string | null;
+  completed_at?: string | null;
+  created_at?: string | null;
 }
 
 // A single bounded poll for the list, not one timer per task.
@@ -58,12 +64,15 @@ export function useRunTask() {
   });
 }
 
-export function useDeleteTask() {
+// DELETE /tasks/{id} is the backend's cancel endpoint: it marks
+// pending/queued/running tasks as cancelled and rejects finished ones (409),
+// so the UI must present it as Cancel, never as delete.
+export function useCancelTask() {
   const queryClient = useQueryClient();
-  
+
   return useMutation({
     mutationFn: (taskId: string) => tasksApi.delete(taskId),
-    onSuccess: () => {
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ['tasks'] });
     },
   });

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import axios from 'axios';
-import { useTasks, usePipelines, useCreateTask, useRunTask, useDeleteTask } from '@/hooks';
-import { Plus, Play, Trash2, Clock, CheckCircle, XCircle, Loader, AlertTriangle } from 'lucide-react';
+import { useTasks, usePipelines, useCreateTask, useRunTask, useCancelTask } from '@/hooks';
+import { Plus, Play, Ban, Clock, CheckCircle, XCircle, Loader, AlertTriangle, Hourglass } from 'lucide-react';
 import type { Task } from '@/hooks/useTasks';
 
 function errorMessage(error: unknown): string {
@@ -13,13 +13,35 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Unknown error';
 }
 
+// One entry per backend TaskStatus (task_queue.py): pending, queued, running,
+// completed, failed, cancelled. Unknown statuses fall back to a neutral badge
+// instead of disappearing.
+const STATUS_META: Record<string, { label: string; icon: JSX.Element; badge: string }> = {
+  pending: { label: 'Pending', icon: <Clock size={14} />, badge: 'bg-gray-100 text-gray-600' },
+  queued: { label: 'Queued', icon: <Hourglass size={14} />, badge: 'bg-blue-50 text-blue-700' },
+  running: { label: 'Running', icon: <Loader size={14} className="animate-spin" />, badge: 'bg-yellow-50 text-yellow-700' },
+  completed: { label: 'Completed', icon: <CheckCircle size={14} />, badge: 'bg-green-50 text-green-700' },
+  failed: { label: 'Failed', icon: <XCircle size={14} />, badge: 'bg-red-50 text-red-700' },
+  cancelled: { label: 'Cancelled', icon: <Ban size={14} />, badge: 'bg-gray-100 text-gray-400' },
+};
+
+const STATUS_FALLBACK = { label: 'Unknown', icon: <Clock size={14} />, badge: 'bg-gray-100 text-gray-600' };
+
+// Backend contract: DELETE /tasks/{id} cancels pending/queued/running tasks
+// and rejects finished ones (409), so terminal tasks get no cancel button.
+const CANCELLABLE_STATUSES = new Set(['pending', 'queued', 'running']);
+
+function formatTime(value: string): string {
+  return new Date(value).toLocaleString();
+}
+
 export default function TasksPage() {
   const { data: tasks, isLoading, isError, error } = useTasks();
   const { data: pipelines } = usePipelines();
   const createTask = useCreateTask();
   const runTask = useRunTask();
-  const deleteTask = useDeleteTask();
-  
+  const cancelTask = useCancelTask();
+
   const [showForm, setShowForm] = useState(false);
   const [formData, setFormData] = useState({
     name: '',
@@ -31,7 +53,9 @@ export default function TasksPage() {
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await createTask.mutateAsync(formData);
+      // No dataset picker exists yet; never send an empty-string dataset_id,
+      // which the backend would store as a dangling foreign key.
+      await createTask.mutateAsync({ ...formData, dataset_id: formData.dataset_id || undefined });
       setShowForm(false);
       setFormData({ name: '', pipeline_id: '', dataset_id: '', input_params: {} });
     } catch {
@@ -46,27 +70,17 @@ export default function TasksPage() {
     }
   };
 
-  const handleDelete = async (id: string) => {
-    if (confirm('Are you sure you want to delete this task?')) {
-      await deleteTask.mutateAsync(id);
+  const handleCancel = async (taskId: string) => {
+    if (confirm('Cancel this task? It will be marked as cancelled and cannot be resumed.')) {
+      try {
+        await cancelTask.mutateAsync(taskId);
+      } catch {
+        // The mutation error is displayed below; the list is refreshed on settlement.
+      }
     }
   };
 
-  const getStatusIcon = (task: Task) => {
-    if (task.outcome_unconfirmed === true) {
-      return <AlertTriangle size={20} className="text-amber-600" aria-label="Outcome unconfirmed" />;
-    }
-    switch (task.status) {
-      case 'completed':
-        return <CheckCircle size={20} className="text-green-600" />;
-      case 'running':
-        return <Loader size={20} className="text-yellow-600 animate-spin" />;
-      case 'failed':
-        return <XCircle size={20} className="text-red-600" />;
-      default:
-        return <Clock size={20} className="text-gray-400" />;
-    }
-  };
+  const statusMeta = (task: Task) => STATUS_META[task.status] ?? STATUS_FALLBACK;
 
   return (
     <div>
@@ -129,7 +143,7 @@ export default function TasksPage() {
               <button
                 type="button"
                 onClick={() => setShowForm(false)}
-                className="btn btn-secondary"
+                className="btn btn-ghost"
               >
                 Cancel
               </button>
@@ -141,6 +155,11 @@ export default function TasksPage() {
       {runTask.isError && (
         <div role="alert" className="card mb-4 text-red-600">
           Failed to submit task: {errorMessage(runTask.error)}. The task list is being refreshed; the server may have accepted the request.
+        </div>
+      )}
+      {cancelTask.isError && (
+        <div role="alert" className="card mb-4 text-red-600">
+          Failed to cancel task: {errorMessage(cancelTask.error)}. The task list is being refreshed; the task may have already finished.
         </div>
       )}
       {isError && (
@@ -156,40 +175,73 @@ export default function TasksPage() {
         </div>
       ) : tasks && tasks.length > 0 ? (
         <div className="space-y-3">
-          {tasks.map((task) => (
-            <div key={task.id} className="card flex items-center justify-between">
-              <div className="flex items-center gap-4">
-                {getStatusIcon(task)}
-                <div>
-                  <h3 className="font-semibold">{task.name}</h3>
-                  <p className="text-sm text-gray-500">
-                    Status: {task.status}
-                    {typeof task.progress === 'number' && Number.isFinite(task.progress) && ` • Progress: ${task.progress}%`}
-                    {task.outcome_unconfirmed === true && ' • Outcome unconfirmed'}
-                    {task.started_at && ` • Started: ${new Date(task.started_at).toLocaleString()}`}
-                  </p>
+          {tasks.map((task) => {
+            const meta = statusMeta(task);
+            const pipelineName = task.pipeline_id
+              ? pipelines?.find((p: any) => p.id === task.pipeline_id)?.name
+              : undefined;
+            return (
+              <div key={task.id} className="card flex items-center justify-between">
+                <div className="flex items-center gap-4 min-w-0">
+                  <div className="flex flex-col items-start gap-1.5 shrink-0">
+                    <span className={`badge ${meta.badge}`} title={`Status: ${task.status}`}>
+                      {meta.icon}
+                      {meta.label}
+                    </span>
+                    {task.outcome_unconfirmed === true && (
+                      <span
+                        className="badge bg-amber-50 text-amber-700"
+                        title="The task finished but its outcome could not be confirmed"
+                      >
+                        <AlertTriangle size={14} />
+                        Outcome unconfirmed
+                      </span>
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="font-semibold truncate">{task.name}</h3>
+                    <p className="text-sm text-gray-500">
+                      {pipelineName && `Pipeline: ${pipelineName} • `}
+                      {typeof task.progress === 'number' && Number.isFinite(task.progress) && `Progress: ${task.progress}%`}
+                      {task.created_at && ` • Created: ${formatTime(task.created_at)}`}
+                      {task.started_at && ` • Started: ${formatTime(task.started_at)}`}
+                      {task.completed_at && ` • Finished: ${formatTime(task.completed_at)}`}
+                    </p>
+                    {task.status === 'failed' && task.error_message && (
+                      <p
+                        className="mt-1 text-sm text-red-600 line-clamp-2"
+                        title={task.error_message}
+                      >
+                        Error: {task.error_message}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {task.status === 'pending' && (
+                    <button
+                      onClick={() => handleRun(task.id)}
+                      className="btn btn-primary flex items-center gap-1 text-sm"
+                      disabled={runTask.isPending}
+                    >
+                      <Play size={16} />
+                      Run
+                    </button>
+                  )}
+                  {CANCELLABLE_STATUSES.has(task.status) && (
+                    <button
+                      onClick={() => handleCancel(task.id)}
+                      className="btn btn-danger flex items-center gap-1 text-sm"
+                      disabled={cancelTask.isPending}
+                    >
+                      <Ban size={16} />
+                      Cancel
+                    </button>
+                  )}
                 </div>
               </div>
-              <div className="flex items-center gap-2">
-                {task.status === 'pending' && (
-                  <button
-                    onClick={() => handleRun(task.id)}
-                    className="btn btn-primary flex items-center gap-1 text-sm"
-                    disabled={runTask.isPending}
-                  >
-                    <Play size={16} />
-                    Run
-                  </button>
-                )}
-                <button
-                  onClick={() => handleDelete(task.id)}
-                  className="p-2 hover:bg-red-50 rounded-lg text-red-600 transition-colors"
-                >
-                  <Trash2 size={18} />
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : !isError && tasks?.length === 0 ? (
         <div className="card text-center py-12">
