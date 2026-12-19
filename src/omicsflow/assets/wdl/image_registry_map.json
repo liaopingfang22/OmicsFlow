@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "updated": "2026-12-19",
+  "evidence_source": "docs/OmicsFlow_WARP验证报告.md（2026-12-18 实测）与 docs/OmicsFlow_半月优化计划.md §2.2；本表只记录有实测证据的状态，禁止把未验证条目标成 verified。",
+  "usage": "由 assets/wdl/tools/wdl_adapt.py 的 map-images 子命令消费。只有 image_overrides 与 enabled=true 的 prefix_rules 会真正改写 WDL 文本；其余条目一律保留原文并在报告中列为 unmapped。",
+  "network_constraints": {
+    "unreachable_verified_2026-12-18": [
+      "us.gcr.io",
+      "gcr.io",
+      "eu.gcr.io",
+      "asia.gcr.io",
+      "us-docker.pkg.dev",
+      "docker.pkg.dev",
+      "mirror.gcr.io",
+      "registry-1.docker.io"
+    ],
+    "verified_pullable_mirrors": {
+      "docker.1ms.run": ["gatk", "picard", "horsefish", "python"],
+      "docker.m.daocloud.io": ["busybox", "ubuntu"]
+    },
+    "gcr_proxy_candidates_failed_2026-12-18": [
+      "gcr.nju.edu.cn → manifest unknown",
+      "gcr.sreok.cn → HTTP 500",
+      "m.daocloud.io/gcr.io/... → denied",
+      "gcr.hub1/hub3.nat.tf → 502"
+    ]
+  },
+  "image_overrides": {},
+  "prefix_rules": [],
+  "candidates_pending_pull_verification": [
+    {
+      "note": "候选映射。2026-12-18 实测只记录了『docker.1ms.run 可拉 gatk/picard/horsefish/python』，未记录完整镜像路径与 tag，因此不能直接写成 enabled 规则。逐条 docker pull 成功后，把带完整路径的映射提升为 prefix_rules(enabled=true) 或 image_overrides，并填写 verify_command / verify_date。",
+      "from": "us.gcr.io/",
+      "to_candidates": ["docker.1ms.run/"]
+    }
+  ],
+  "warp_images_needing_internal_import": {
+    "note": "WARP RNAWithUMIsPipeline 全流程 23 个 task 共用 10 个镜像；以下 5 个在公共镜像源无现成版本（均属 us.gcr.io/*，Docker Hub 无对应仓库），需内网 registry 导入或离线 docker save 传输（半月计划 §2.3 第 5 项）。",
+    "images": ["fgbio", "samtools-star", "umi_tools", "rnaseqc", "tag-tools"]
+  },
+  "integrity_rule": "任何条目标 status=verified 时必须同时附 verify_command 与 verify_date；没有 pull 实证的条目不得设 enabled=true。"
+}
