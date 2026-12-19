@@ -19,6 +19,7 @@ process SALMON_QUANT {
     tag "SALMON_QUANT on ${sample}"
     container "quay.io/biocontainers/salmon:1.10.3--h6dccd9a_2"
     cpus params.threads ?: 8
+    publishDir "${params.output_dir}/salmon", mode: 'copy'
 
     input:
     tuple val(sample), path(read1), path(read2)
@@ -68,6 +69,7 @@ process SALMON_QUANT_SINGLE {
 process SALMON_MERGE {
     tag "SALMON_MERGE"
     container "quay.io/biocontainers/salmon:1.10.3--h6dccd9a_2"
+    publishDir "${params.output_dir}", mode: 'copy'
 
     input:
     path(quant_dirs)
@@ -90,7 +92,7 @@ process SALMON_MERGE {
         sf = os.path.join(d, 'quant.sf')
         if os.path.isfile(sf):
             df = pd.read_csv(sf, sep='\t')
-            sample_name = d.replace('_quant', '')
+            sample_name = d[:-len('_quant')] if d.endswith('_quant') else d
             samples.append(sample_name)
             counts_list.append(df.set_index('Name')['NumReads'])
             tpm_list.append(df.set_index('Name')['TPM'])

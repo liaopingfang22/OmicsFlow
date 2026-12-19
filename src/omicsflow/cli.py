@@ -475,44 +475,17 @@ def _cmd_validate(args) -> int:
     with no contract reports ``unvalidated`` and exits 3, because a missing
     schema is not evidence that the inputs are good.
     """
-    from omicsflow.contracts import ContractError, PipelineContract, read_sample_sheet
+    from omicsflow.contracts import ContractError, PipelineContract, validate_effective_inputs
 
     try:
         contract = PipelineContract.load(args.assay)
+        params = _cli_params(args)
+        params, rows, result = validate_effective_inputs(
+            args.assay, params, args.sample_sheet, contract=contract
+        )
     except ContractError as exc:
-        print(f"contract error: {exc}", file=sys.stderr)
+        print(f"input error: {exc}", file=sys.stderr)
         return 2
-
-    params: dict = {}
-    if args.params:
-        try:
-            params = json.loads(Path(args.params).read_text())
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"could not read params JSON: {exc}", file=sys.stderr)
-            return 2
-
-    # CLI overrides win; this mirrors how `omicsflow run` will assemble params.
-    for item in args.set or []:
-        if "=" not in item:
-            print(f"--set expects key=value, got {item!r}", file=sys.stderr)
-            return 2
-        key, _, raw = item.partition("=")
-        params[key.strip()] = _coerce(raw.strip())
-
-    rows = None
-    if args.sample_sheet:
-        try:
-            rows = read_sample_sheet(args.sample_sheet)
-        except ContractError as exc:
-            print(f"sample sheet error: {exc}", file=sys.stderr)
-            return 2
-        # The sample sheet *is* the value of the ``sample_sheet`` parameter, so
-        # validating the file without telling the contract where it came from
-        # would then report that parameter as missing. Fill it in unless the
-        # caller overrode it explicitly.
-        params.setdefault("sample_sheet", args.sample_sheet)
-
-    result = contract.validate_all(params, rows)
 
     if args.json:
         print(json.dumps(result, indent=2))
@@ -533,6 +506,31 @@ def _cmd_validate(args) -> int:
                   f"<assets>/contracts to enable checking")
 
     return {"valid": 0, "invalid": 1}.get(result["status"], 3)
+
+
+def _cli_params(args) -> dict:
+    """Merge CLI overrides and reject conflicting RNA-seq sheet sources."""
+    from omicsflow.contracts import ContractError, same_input_path
+
+    params = {}
+    if args.params:
+        try:
+            params = json.loads(Path(args.params).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ContractError(f"could not read params JSON: {exc}") from exc
+        if not isinstance(params, dict):
+            raise ContractError("params JSON must be an object")
+    for item in args.set or []:
+        if "=" not in item:
+            raise ContractError(f"--set expects key=value, got {item!r}")
+        key, _, raw = item.partition("=")
+        key = key.strip()
+        value = _coerce(raw.strip())
+        if (args.assay == "rnaseq" and key == "sample_sheet" and key in params
+                and not same_input_path(params[key], value)):
+            raise ContractError("conflicting sample_sheet values")
+        params[key] = value
+    return params
 
 
 def _coerce(raw: str):
@@ -568,10 +566,22 @@ def cmd_run(args) -> int:
     """
     import asyncio
 
-    from omicsflow.contracts import ContractError, PipelineContract, read_sample_sheet
+    from omicsflow.contracts import ContractError, PipelineContract, validate_effective_inputs
     from omicsflow.manifest import RunManifest
     from omicsflow.services.nextflow import NextflowService
     from omicsflow.services.pipeline_catalog import resolve
+
+    if args.resume and not args.run_id:
+        print("--resume requires an explicit --run-id", file=sys.stderr)
+        return 2
+    # Validate before building any manifest path, including --outdir.
+    if args.run_id is not None:
+        from omicsflow.services.paths import storage_layout
+        try:
+            storage_layout.run_dir(args.run_id)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
 
     entry = resolve(args.assay)
     if not entry:
@@ -585,49 +595,16 @@ def cmd_run(args) -> int:
         )
         return 2
 
-    service = NextflowService()
-    if not args.dry_run and not service.is_available():
-        # Only a real launch needs the executable. A dry run must work on a
-        # machine without Nextflow, otherwise the contract gate cannot be
-        # exercised where it is most useful — during planning.
-        print(
-            "nextflow not found; install Nextflow or set OMICSFLOW_NEXTFLOW_PATH",
-            file=sys.stderr,
-        )
-        return 2
-
-    # ---------------------------------------------------------- parameters
-    params: dict = {}
-    if args.params:
-        try:
-            params = json.loads(Path(args.params).read_text())
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"could not read params JSON: {exc}", file=sys.stderr)
-            return 2
-    for item in args.set or []:
-        if "=" not in item:
-            print(f"--set expects key=value, got {item!r}", file=sys.stderr)
-            return 2
-        key, _, raw = item.partition("=")
-        params[key.strip()] = _coerce(raw.strip())
-
-    rows = None
-    if args.sample_sheet:
-        try:
-            rows = read_sample_sheet(args.sample_sheet)
-        except ContractError as exc:
-            print(f"sample sheet error: {exc}", file=sys.stderr)
-            return 2
-        params.setdefault("sample_sheet", args.sample_sheet)
-
-    # ------------------------------------------------------------ contract
+    # Merge all sources first, then validate the exact inputs passed to Nextflow.
     try:
         contract = PipelineContract.load(args.assay)
+        params = _cli_params(args)
+        params, rows, verdict = validate_effective_inputs(
+            args.assay, params, args.sample_sheet, contract=contract
+        )
     except ContractError as exc:
-        print(f"contract error: {exc}", file=sys.stderr)
+        print(f"input error: {exc}", file=sys.stderr)
         return 2
-
-    verdict = contract.validate_all(params, rows)
     if verdict["status"] == "invalid":
         print(f"refusing to start: {len(verdict['problems'])} contract problem(s)", file=sys.stderr)
         for problem in verdict["problems"]:
@@ -643,6 +620,14 @@ def cmd_run(args) -> int:
                 file=sys.stderr,
             )
             return 3
+
+    service = NextflowService()
+    if not args.dry_run and not service.is_available():
+        print(
+            "nextflow not found; install Nextflow or set OMICSFLOW_NEXTFLOW_PATH",
+            file=sys.stderr,
+        )
+        return 2
 
     defaults = contract.defaults()
     for key, value in defaults.items():
@@ -665,13 +650,18 @@ def cmd_run(args) -> int:
 
     output_dir = Path(args.outdir).expanduser() if args.outdir else service.output_dir
 
-    # Build the argv once, before branching. Previously this was only assigned
-    # inside the dry-run branch, so a real run hit UnboundLocalError before it
-    # could launch anything.
-    argv = service.build_command(
-        entry["workflow"], {}, params, run_id, resume=args.resume
-    )
-    manifest.set_command(argv)
+    # Only plan separately for dry-run; a real launch builds its command in the
+    # service, which returns the exact argv it attempted to execute.
+    try:
+        argv = service.build_command(
+            entry["workflow"], {}, params, run_id, resume=args.resume
+        ) if args.dry_run else None
+    except (ValueError, FileNotFoundError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if argv is not None:
+        import shlex
+        manifest.data["command"] = shlex.join(argv)
 
     print(f"run {run_id}: {args.assay}")
     if args.dry_run:
@@ -682,15 +672,30 @@ def cmd_run(args) -> int:
         print(f"manifest: {path}")
         return 0
 
-    # ``resume`` has to be forwarded here as well: build_command honoured it,
-    # but the service call used to drop it, so ``--resume`` on the CLI silently
-    # did nothing and every run started from zero.
-    result = asyncio.run(
-        service.run_workflow(
-            entry["workflow"], {}, params, run_id, resume=args.resume
+    # Record launch failures as well as ordinary non-zero exits. The command is
+    # an attempted invocation; Popen itself may have failed before starting it.
+    try:
+        result = asyncio.run(
+            service.run_workflow(
+                entry["workflow"], {}, params, run_id, resume=args.resume
+            )
         )
-    )
+    except Exception as exc:
+        result = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
 
+    command = result.get("command")
+    if command:
+        if isinstance(command, (list, tuple)):
+            import shlex
+            command = shlex.join(command)
+        manifest.data["command"] = command
+    if result.get("log_path"):
+        manifest.data["log_path"] = str(result["log_path"])
+    if result.get("return_code") is not None:
+        manifest.data["return_code"] = result["return_code"]
+    if result.get("error"):
+        manifest.note(f"Execution error: {result['error']}")
+        print(f"execution error: {result['error']}", file=sys.stderr)
     status = "completed" if result.get("status") == "completed" else "failed"
     manifest.finish(status)
     path = manifest.write(output_dir / run_id)

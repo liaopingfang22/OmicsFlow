@@ -19,6 +19,7 @@ process SAMTOOLS_INDEX_TUPLE {
     tag "SAMTOOLS_INDEX on ${sample}"
     container "quay.io/biocontainers/samtools:1.20--h50ea8bc_0"
     cpus 2
+    publishDir "${params.output_dir}", mode: 'copy'
 
     input:
     tuple val(sample), path(bam)
@@ -35,6 +36,7 @@ process SAMTOOLS_INDEX_TUPLE {
 process SAMTOOLS_STATS {
     tag "SAMTOOLS_STATS on ${sample}"
     container "quay.io/biocontainers/samtools:1.20--h50ea8bc_0"
+    publishDir "${params.output_dir}", mode: 'copy'
 
     input:
     tuple val(sample), path(bam)
@@ -51,6 +53,7 @@ process SAMTOOLS_STATS {
 process SAMTOOLS_FLAGSTAT {
     tag "SAMTOOLS_FLAGSTAT on ${sample}"
     container "quay.io/biocontainers/samtools:1.20--h50ea8bc_0"
+    publishDir "${params.output_dir}", mode: 'copy'
 
     input:
     tuple val(sample), path(bam)

@@ -1,25 +1,20 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "omicsflow/rnaseq.input.schema.json",
-  "title": "OmicsFlow rnaseq sample sheet",
+  "title": "OmicsFlow rnaseq sample sheet (TSV)",
   "type": "array",
   "items": {
     "type": "object",
     "properties": {
-      "sample": {
-        "type": [
-          "string",
-          "integer"
-        ],
+      "sample_id": {
+        "type": "string",
         "pattern": "^\\S+$",
-        "meta": [
-          "id"
-        ],
-        "errorMessage": "Sample name must be provided and cannot contain spaces"
-      }
+        "meta": ["id"],
+        "errorMessage": "sample_id must be provided and cannot contain whitespace"
+      },
+      "read1": {"type": "string", "minLength": 1},
+      "read2": {"type": "string", "minLength": 1}
     },
-    "required": [
-      "sample"
-    ]
+    "required": ["sample_id", "read1", "read2"]
   }
 }

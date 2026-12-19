@@ -34,13 +34,9 @@ workflow {
     QC_FASTQC(fastq_ch)
 
     // Trim adapters
-    TRIM_ADAPTERS(fastq_ch)
+    // Trim adapters (paired-end; outputs are bound by name, no glob order guess)
+    TRIM_ADAPTERS(samples_ch)
     trimmed_ch = TRIM_ADAPTERS.out.trimmed
-        .map { sid, files -> 
-            def r1 = files instanceof List ? files[0] : files
-            def r2 = files instanceof List ? files[1] : null
-            tuple(sid, r1, r2)
-        }
 
     if (params.method == "star_salmon" || params.method == "star_only") {
         // STAR alignment
@@ -50,18 +46,19 @@ workflow {
         // BAM QC
         SAMTOOLS_STATS(STAR_ALIGN.out.bam)
         SAMTOOLS_FLAGSTAT(STAR_ALIGN.out.bam)
+        SAMTOOLS_INDEX_TUPLE(STAR_ALIGN.out.bam)
 
         if (params.method == "star_salmon") {
             // Also run Salmon for TPM quantification
             SALMON_INDEX(file(params.transcriptome))
             SALMON_QUANT(trimmed_ch, SALMON_INDEX.out.index)
-            SALMON_MERGE(SALMON_QUANT.out.quant.collect())
+            SALMON_MERGE(SALMON_QUANT.out.quant.map { sample, quant_dir -> quant_dir }.collect())
         }
     } else if (params.method == "salmon_only") {
         // Alignment-free quantification
         SALMON_INDEX(file(params.transcriptome))
         SALMON_QUANT(trimmed_ch, SALMON_INDEX.out.index)
-        SALMON_MERGE(SALMON_QUANT.out.quant.collect())
+        SALMON_MERGE(SALMON_QUANT.out.quant.map { sample, quant_dir -> quant_dir }.collect())
     }
 
     // Collect QC reports

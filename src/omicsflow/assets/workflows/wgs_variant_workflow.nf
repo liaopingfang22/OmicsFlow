@@ -32,14 +32,9 @@ workflow {
     QC_FASTQC(fastq_ch)
     QC_MULTIQC(QC_FASTQC.out.zip.collect())
 
-    // Trim adapters
-    TRIM_ADAPTERS(fastq_ch)
+    // Trim adapters (paired-end; outputs are bound by name, no glob order guess)
+    TRIM_ADAPTERS(samples_ch)
     trimmed_ch = TRIM_ADAPTERS.out.trimmed
-        .map { sid, files ->
-            def r1 = files instanceof List ? files[0] : files
-            def r2 = files instanceof List ? files[1] : null
-            tuple(sid, r1, r2)
-        }
 
     // BWA-MEM2 alignment
     ref_file = file(params.reference)

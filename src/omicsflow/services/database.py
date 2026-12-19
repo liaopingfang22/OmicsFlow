@@ -78,6 +78,28 @@ async def init_db() -> None:
         await conn.run_sync(Base.metadata.create_all)
 
 
+async def interrupt_unfinished_tasks() -> int:
+    """Mark orphanable tasks without asserting that an external process stopped."""
+    from sqlalchemy import case, update
+    from omicsflow.models.database import Task
+
+    message = ("Interrupted by executor shutdown or restart; external process "
+               "status is unknown. No automatic restart was attempted.")
+    async with get_session_maker()() as session:
+        result = await session.execute(
+            update(Task).where(Task.status.in_(("queued", "running"))).values(
+                status="interrupted",
+                error_message=case(
+                    (Task.error_message.is_not(None), Task.error_message + "\n" + message),
+                    else_=message,
+                ),
+                completed_at=None,
+            )
+        )
+        await session.commit()
+        return result.rowcount
+
+
 async def close_db() -> None:
     global _engine, _session_maker
     if _engine is not None:

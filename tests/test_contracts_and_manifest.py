@@ -483,16 +483,40 @@ def test_contract_loader_and_cli_agree_on_the_same_directory():
 # ---------------------------------------------------------------------------
 
 
-def test_build_command_adds_resume_and_report():
-    from omicsflow.services.nextflow import NextflowService
+def test_build_command_adds_resume_and_report(tmp_path, monkeypatch):
+    import shlex
 
+    from omicsflow.services.nextflow import NextflowService
+    from omicsflow.services.paths import StorageLayout
+
+    root = tmp_path / "runs"
+    monkeypatch.setattr(StorageLayout, "output_dir", property(lambda self: root))
+    monkeypatch.setattr(NextflowService, "workflow_dir", property(lambda self: tmp_path))
+    workflow = tmp_path / "rnaseq_workflow.nf"
+    workflow.write_text("workflow {}")
     svc = NextflowService()
     plain = svc.build_command("rnaseq_workflow", {}, {}, "r1", resume=False)
-    resumed = svc.build_command("rnaseq_workflow", {}, {}, "r1", resume=True)
 
     assert "-resume" not in plain
-    assert "-resume" in resumed
     assert "-with-report" in plain
+    with pytest.raises(ValueError, match="history"):
+        svc.build_command("rnaseq_workflow", {}, {}, "r1", resume=True)
+
+    # Match an actual invocation to a specific historical session, not the most
+    # recent arbitrary session selected by a bare -resume flag.
+    session = "12345678-1234-1234-1234-123456789abc"
+    history = root / "r1" / ".nextflow" / "history"
+    history.parent.mkdir()
+    history.write_text(
+        "2020-01-01\tERR\t" + plain[plain.index("-name") + 1]
+        + "\t-\thash\t" + session + "\tnextflow run "
+        + shlex.quote(str(workflow)) + "\n"
+    )
+    resumed = svc.build_command("rnaseq_workflow", {}, {}, "r1", resume=True)
+    assert resumed[resumed.index("-resume") + 1] == session
+    assert resumed[resumed.index("-name") + 1] != plain[plain.index("-name") + 1]
+    assert resumed[resumed.index("-w") + 1] == plain[plain.index("-w") + 1]
+    assert "-with-report" in resumed
 
 
 def test_build_command_does_not_duplicate_nf_suffix():

@@ -36,6 +36,7 @@ warning — it does **not** silently pass.
 """
 from __future__ import annotations
 
+import csv
 import json
 import re
 from pathlib import Path
@@ -363,31 +364,139 @@ class PipelineContract:
 
 
 def read_sample_sheet(path: str | Path) -> list[dict]:
-    """Read a CSV/TSV sample sheet into a list of string-keyed records.
+    """Read a CSV/TSV sample sheet using CSV quoting rules.
 
-    Kept deliberately small: nf-core pipelines accept a CSV, so the contract
-    validator should speak the same format rather than a bespoke one.
+    This generic reader preserves the historical delimiter selection and short
+    row padding used for non-RNA-seq contracts.
     """
     path = Path(path)
-    if not path.exists():
-        raise ContractError(f"sample sheet not found: {path}")
+    try:
+        with path.open(encoding="utf-8", errors="replace", newline="") as handle:
+            first = handle.readline()
+            if not first:
+                return []
+            delimiter = "\t" if path.suffix.lower() in {".tsv", ".txt"} and "\t" in first else ","
+            handle.seek(0)
+            reader = csv.reader(handle, delimiter=delimiter)
+            header = next((record for record in reader if record and any(c.strip() for c in record)), [])
+            header = [h.strip() for h in header]
+            rows = []
+            for cells in reader:
+                if not cells or not any(c.strip() for c in cells):
+                    continue
+                cells = [c.strip() for c in cells]
+                cells += [""] * (len(header) - len(cells))
+                rows.append(dict(zip(header, cells)))
+            return rows
+    except (OSError, csv.Error) as exc:
+        raise ContractError(f"cannot read sample sheet {path}: {exc}") from exc
 
-    raw = path.read_text(encoding="utf-8", errors="replace")
-    lines = [ln for ln in raw.splitlines() if ln.strip()]
-    if not lines:
-        return []
 
-    delimiter = "\t" if path.suffix.lower() in {".tsv", ".txt"} and "\t" in lines[0] else ","
-    header = [h.strip() for h in lines[0].split(delimiter)]
+def same_input_path(first: Any, second: Any, *, base_dir: str | Path | None = None) -> bool:
+    """Compare two caller-relative local paths without requiring they exist."""
+    if not isinstance(first, (str, Path)) or not isinstance(second, (str, Path)):
+        return first == second
+    base = Path(base_dir or Path.cwd()).resolve()
+    def resolved(value: str | Path) -> Path:
+        p = Path(value).expanduser()
+        return (p if p.is_absolute() else base / p).resolve()
+    return resolved(first) == resolved(second)
 
-    rows: list[dict] = []
-    for line in lines[1:]:
-        cells = [c.strip() for c in line.split(delimiter)]
-        # Pad short rows so a missing trailing column surfaces as an empty
-        # required field rather than shifting the other columns.
-        cells += [""] * (len(header) - len(cells))
-        rows.append(dict(zip(header, cells)))
-    return rows
+
+def validate_effective_inputs(
+    assay: str,
+    params: dict,
+    sample_sheet: str | Path | None = None,
+    *,
+    base_dir: str | Path | None = None,
+    contract: PipelineContract | None = None,
+) -> tuple[dict, Optional[list[dict]], dict]:
+    """Validate the effective inputs and return (launch parameters, rows, verdict).
+
+    Web callers may use this before scheduling and must launch with the returned
+    parameters. ``base_dir`` is the caller's path base, not the Nextflow working
+    directory. For rnaseq the sheet and other input parameters are made absolute;
+    read1/read2 must already be absolute because the workflow reads them directly
+    from the sheet in its separate run directory. The sheet is not rewritten.
+    Conflicting sheet sources and malformed files raise ContractError.
+    """
+    contract = contract or PipelineContract.load(assay)
+    effective = dict(params)
+    rows = None
+    if assay != "rnaseq":
+        if sample_sheet:
+            rows = read_sample_sheet(sample_sheet)
+            effective.setdefault("sample_sheet", sample_sheet)
+        return effective, rows, contract.validate_all(effective, rows)
+
+    # Defaults must participate in validation because they also reach Nextflow.
+    for key, value in contract.defaults().items():
+        effective.setdefault(key, value)
+    base = Path(base_dir or Path.cwd()).resolve()
+    given = effective.get("sample_sheet")
+    if sample_sheet is not None:
+        if given is not None and not same_input_path(given, sample_sheet, base_dir=base):
+            raise ContractError("conflicting sample_sheet values")
+        effective["sample_sheet"] = str(sample_sheet)
+
+    # Normalize only the paths passed as parameters; workflow sheet values are
+    # consumed verbatim and cannot safely be rebased without changing the file.
+    for key in ("sample_sheet", "fastq_dir", "reference", "gtf", "transcriptome"):
+        value = effective.get(key)
+        if isinstance(value, str) and value:
+            p = Path(value).expanduser()
+            effective[key] = str((p if p.is_absolute() else base / p).resolve())
+
+    sheet = effective.get("sample_sheet")
+    if isinstance(sheet, str) and sheet:
+        try:
+            with open(sheet, encoding="utf-8", newline="") as handle:
+                reader = csv.reader(handle, delimiter="\t", strict=True)
+                header = next(reader, None)
+                if not header:
+                    raise ContractError("RNA-seq sample sheet is empty")
+                if len(set(header)) != len(header) or any(not h for h in header):
+                    raise ContractError("RNA-seq sample sheet has duplicate or empty column names")
+                missing = set(("sample_id", "read1", "read2")) - set(header)
+                if missing:
+                    raise ContractError("RNA-seq sample sheet missing columns: " + ", ".join(sorted(missing)))
+                rows = []
+                for record in reader:
+                    if not record:
+                        continue
+                    if len(record) != len(header):
+                        raise ContractError(f"RNA-seq sample sheet malformed at line {reader.line_num}: expected {len(header)} columns, got {len(record)}")
+                    rows.append(dict(zip(header, record)))
+        except (OSError, UnicodeError, csv.Error) as exc:
+            raise ContractError(f"cannot read RNA-seq sample sheet {sheet}: {exc}") from exc
+
+    verdict = contract.validate_all(effective, rows)
+    problems = verdict["problems"]
+    for key in ("fastq_dir", "reference", "gtf", "transcriptome"):
+        value = effective.get(key)
+        if isinstance(value, str) and value:
+            path = Path(value)
+            valid = path.is_dir() if key == "fastq_dir" else path.is_file()
+            if not valid:
+                problems.append(_problem(f"params.{key}", f"{'directory' if key == 'fastq_dir' else 'file'} does not exist: {value}"))
+    seen = set()
+    for i, row in enumerate(rows or []):
+        sid = row.get("sample_id", "")
+        if sid:
+            if sid in seen:
+                problems.append(_problem(f"rows[{i}].sample_id", "duplicate sample_id", sid))
+            seen.add(sid)
+        for key in ("read1", "read2"):
+            value = row.get(key, "")
+            if not value:
+                continue  # schema already reports the missing field
+            if not Path(value).is_absolute():
+                problems.append(_problem(f"rows[{i}].{key}", "read path must be absolute (Nextflow uses a separate run directory)", value))
+            elif not Path(value).is_file():
+                problems.append(_problem(f"rows[{i}].{key}", "read file does not exist", value))
+    if problems:
+        verdict["status"] = "invalid"
+    return effective, rows, verdict
 
 
 def cross_check_with_jsonschema(schema: dict, instance: Any) -> Optional[list[str]]:

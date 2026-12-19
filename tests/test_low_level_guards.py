@@ -111,39 +111,53 @@ def test_no_shell_string_interpolation_in_source():
     assert not offenders, f"shell-injection sinks: {offenders}"
 
 
-def test_nextflow_stop_uses_argv_not_a_shell(tmp_path, monkeypatch):
-    """The cancel path must pass the task id as one argv element."""
+@pytest.mark.parametrize("registered,stale_pid", [(False, False), (True, False), (True, True)])
+def test_cancel_untracked_task_neither_signals_nor_claims_success(
+    tmp_path, monkeypatch, registered, stale_pid
+):
+    """Unknown processes cannot be cancelled via PID files or CLI fallbacks."""
+    import asyncio
+    import os
+    import subprocess
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
     from omicsflow.services import task_queue
 
-    captured = {}
+    # Keep shell metacharacters in the caller-supplied ID: no fallback may
+    # execute them, or even invoke a supposedly safe external stop command.
+    task_id = "x; touch should-not-run"
+    task = {"status": task_queue.TaskStatus.RUNNING}
+    monkeypatch.setattr(task_queue, "_tasks", {task_id: task} if registered else {})
+    monkeypatch.setattr(task_queue, "_processes", {})
+    monkeypatch.setattr(task_queue, "_starting", {})
+    monkeypatch.setattr(task_queue, "_cancellations", {})
+    monkeypatch.setattr(
+        task_queue, "settings", SimpleNamespace(resolved_output_dir=lambda: str(tmp_path))
+    )
+    task_dir = tmp_path / task_id
+    task_dir.mkdir()
+    if stale_pid:
+        (task_dir / ".nextflow.pid").write_text("12345")
 
-    def fake_run(argv, **kwargs):
-        captured["argv"] = argv
-        captured["kwargs"] = kwargs
-
-        class R:
-            returncode = 0
-
-        return R()
-
-    monkeypatch.setattr(task_queue.subprocess, "run", fake_run)
-
-    # A task id containing shell metacharacters must arrive intact (one argv
-    # element) instead of being interpreted by a shell.
-    evil = "x; rm -rf /tmp/should-not-run"
-    import asyncio
-
-    (tmp_path / "out" / "t1").mkdir(parents=True)
-    monkeypatch.setenv("OMICSFLOW_OUTPUT_DIR", str(tmp_path / "out"))
-    from omicsflow.config import get_settings
-
-    get_settings.cache_clear()
-    monkeypatch.setattr(task_queue, "settings", get_settings())
-    monkeypatch.setattr(task_queue, "_tasks", {"t1": {"status": task_queue.TaskStatus.RUNNING}})
-    ok = asyncio.run(task_queue.cancel_task("t1"))
-    assert ok is True
-    assert captured["argv"] == ["nextflow", "stop", "t1"]
-    assert captured["kwargs"].get("shell") is not True
+    with monkeypatch.context() as patch:
+        kill = Mock()
+        killpg = Mock()
+        run = Mock()
+        popen = Mock()
+        system = Mock()
+        patch.setattr(os, "kill", kill)
+        patch.setattr(os, "killpg", killpg)
+        patch.setattr(os, "system", system)
+        patch.setattr(subprocess, "run", run)
+        patch.setattr(subprocess, "Popen", popen)
+        assert asyncio.run(task_queue.cancel_task(task_id)) is False
+        for call in (kill, killpg, run, popen, system):
+            call.assert_not_called()
+    if registered:
+        assert task == {"status": task_queue.TaskStatus.RUNNING}
+    else:
+        assert task_queue._tasks == {}
 
 
 # ---------------------------------------------------------------------------
@@ -151,27 +165,36 @@ def test_nextflow_stop_uses_argv_not_a_shell(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _build_app(mode: str):
-    """Reload the app with a given mode so settings take effect."""
-    import importlib
-    import os
-
-    os.environ["OMICSFLOW_MODE"] = mode
+@pytest.fixture
+def build_mode_app(monkeypatch):
+    """Isolate mode settings and build the actual routers without app lifespan."""
+    from fastapi import FastAPI
+    from omicsflow.api import api_router
     from omicsflow.config import get_settings
 
-    get_settings.cache_clear()
-    import omicsflow.api.main as main
+    def build(mode):
+        monkeypatch.setenv("OMICSFLOW_MODE", mode)
+        get_settings.cache_clear()
+        app = FastAPI()
+        app.include_router(api_router, prefix="/api/v1")
+        return app
 
-    importlib.reload(main)
-    return main.app
+    yield build
+    get_settings.cache_clear()
 
 
 @pytest.mark.asyncio
-async def test_agent_endpoints_reject_anonymous_when_shared():
-    """In server/hpc mode an unauthenticated POST must be 401, not 200."""
+@pytest.mark.parametrize("mode", ["server", "hpc"])
+async def test_agent_endpoints_reject_anonymous_when_shared(build_mode_app, monkeypatch, mode):
+    """Anonymous requests must be rejected without even creating a DB session."""
     from httpx import ASGITransport, AsyncClient
+    from omicsflow.services import database
 
-    app = _build_app("server")
+    def unexpected_db():
+        pytest.fail("anonymous shared-mode request resolved the database")
+
+    monkeypatch.setattr(database, "get_session_maker", unexpected_db)
+    app = build_mode_app(mode)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
         for path, payload in (
             ("/api/v1/agents/intake", {"fastq_files": []}),
@@ -180,17 +203,66 @@ async def test_agent_endpoints_reject_anonymous_when_shared():
         ):
             resp = await client.post(path, json=payload) if payload is not None else await client.post(path)
             assert resp.status_code == 401, f"{path} returned {resp.status_code} without credentials"
+            assert resp.headers["www-authenticate"] == "Bearer"
 
 
 @pytest.mark.asyncio
-async def test_agent_endpoints_allow_anonymous_in_local_mode():
+async def test_agent_endpoints_allow_anonymous_in_local_mode(build_mode_app):
     """A single-user workstation install must not require a token."""
     from httpx import ASGITransport, AsyncClient
+    from omicsflow.services.database import get_db
 
-    app = _build_app("local")
+    app = build_mode_app("local")
+
+    async def fake_db():
+        yield None
+
+    app.dependency_overrides[get_db] = fake_db
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
         resp = await client.post("/api/v1/ecosystem/rebuild")
         assert resp.status_code == 200, f"local mode rejected an anonymous local call: {resp.status_code}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity,active,expected", [
+    (None, None, 401),
+    ("missing", None, 401),
+    ("user", False, 401),
+    ("user", True, 200),
+])
+async def test_shared_auth_still_checks_token_and_user(build_mode_app, monkeypatch, identity, active, expected):
+    """Credentials still require a valid token and an active database user."""
+    from types import SimpleNamespace
+    from fastapi import Depends
+    from httpx import ASGITransport, AsyncClient
+    from omicsflow.api import deps
+    from omicsflow.services.database import get_db
+
+    app = build_mode_app("server")
+    calls = []
+
+    class FakeDB:
+        async def execute(self, query):
+            calls.append(query)
+            user = None if active is None else SimpleNamespace(username="user", is_active=active)
+            return SimpleNamespace(scalar_one_or_none=lambda: user)
+
+    async def fake_db():
+        yield FakeDB()
+
+    app.dependency_overrides[get_db] = fake_db
+    monkeypatch.setattr(deps, "decode_access_token", lambda token: identity)
+
+    @app.get("/test-auth")
+    async def protected(user=Depends(deps.require_user_when_shared)):
+        return {"user": user.username}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        resp = await client.get("/test-auth", headers={"Authorization": "Bearer test-token"})
+    assert resp.status_code == expected
+    assert len(calls) == (0 if identity is None else 1)
+    if expected == 200:
+        assert resp.json() == {"user": "user"}
 
 
 # ---------------------------------------------------------------------------
@@ -267,7 +339,7 @@ async def test_password_verification_does_not_stall_the_event_loop():
 # ---------------------------------------------------------------------------
 
 
-def test_resume_gets_a_fresh_run_name():
+def test_resume_gets_a_fresh_run_name(monkeypatch):
     """A resumed run must not reuse the original run name.
 
     The narrow, verified constraint: Nextflow rejects reused run names with
@@ -276,6 +348,7 @@ def test_resume_gets_a_fresh_run_name():
     """
     from omicsflow.services.nextflow import NextflowService
 
+    monkeypatch.setattr(NextflowService, "_original_session", staticmethod(lambda cwd, prefix, workflow: "12345678-1234-1234-1234-123456789abc"))
     cmd = NextflowService().build_command(
         "rnaseq_workflow", {}, {}, "run1", resume=True, work_dir="/tmp/wd"
     )
@@ -285,10 +358,11 @@ def test_resume_gets_a_fresh_run_name():
     assert "run1" not in names, "reusing the original run name would be rejected"
 
 
-def test_resume_keeps_the_work_dir():
+def test_resume_keeps_the_work_dir(monkeypatch):
     """``-resume`` is useless without ``-w``: the cache lives in the work dir."""
     from omicsflow.services.nextflow import NextflowService
 
+    monkeypatch.setattr(NextflowService, "_original_session", staticmethod(lambda cwd, prefix, workflow: "12345678-1234-1234-1234-123456789abc"))
     cmd = NextflowService().build_command(
         "rnaseq_workflow", {}, {}, "run1", resume=True, work_dir="/tmp/wd"
     )

@@ -75,8 +75,23 @@ async def get_current_superuser(
 # ---------------------------------------------------------------------------
 
 
-async def require_user_when_shared(
+async def _credentials_for_mode(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(optional_bearer),
+) -> Optional[HTTPAuthorizationCredentials]:
+    """Reject anonymous shared-mode requests before resolving the database."""
+    from omicsflow.config import get_settings
+
+    if credentials is None and get_settings().mode != "local":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return credentials
+
+
+async def require_user_when_shared(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_credentials_for_mode),
     db: AsyncSession = Depends(get_db),
 ) -> Optional["User"]:
     """Authenticate when the deployment is shared; allow anonymous in local mode.
@@ -84,19 +99,8 @@ async def require_user_when_shared(
     Returning ``None`` in local mode is deliberate: it means "no identity in
     this install", which is different from "authentication failed".
     """
-    from omicsflow.config import get_settings
-
-    settings = get_settings()
-    shared = getattr(settings, "mode", "local") != "local"
-
     if credentials is None:
-        if not shared:
-            return None
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Not authenticated",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        return None
 
     username = decode_access_token(credentials.credentials)
     if username is None:

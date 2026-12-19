@@ -7,7 +7,8 @@ import logging
 
 from omicsflow import paths
 from omicsflow.config import get_settings
-from omicsflow.services.database import init_db, close_db
+from omicsflow.services.database import init_db, close_db, get_engine, interrupt_unfinished_tasks
+from omicsflow.services.lifecycle_lock import LifecycleLock
 from omicsflow.services.logging_config import setup_logging
 from omicsflow.middleware import (
     RequestTracingMiddleware,
@@ -31,13 +32,46 @@ _start_time = datetime.now(timezone.utc)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import asyncio
+    from omicsflow.services import task_queue
+
     logger.info("OmicsFlow starting up...")
-    await init_db()
-    logger.info("Database initialized")
-    yield
-    logger.info("OmicsFlow shutting down...")
-    await close_db()
-    logger.info("Database connections closed")
+    # Use the actual engine URL: an engine may have been created during import.
+    lock = LifecycleLock(
+        get_engine().url.render_as_string(hide_password=False),
+        settings.mode,
+        task_queue.settings.resolved_output_dir(),
+    )
+    lock.acquire()
+    initialized = False
+    try:
+        await init_db()
+        initialized = True
+        count = await interrupt_unfinished_tasks()
+        # Discard stale in-memory status after an earlier lifespan in this process.
+        task_queue._tasks.clear()
+        logger.info("Database initialized; marked %d unfinished tasks interrupted", count)
+        yield
+    finally:
+        try:
+            if initialized:
+                logger.info("OmicsFlow shutting down...")
+                # Stop local bookkeeping before changing persisted state. Cancelling
+                # an asyncio task does not prove its subprocess has terminated.
+                executions = [task for task in task_queue._executions.values() if not task.done()]
+                for task in executions:
+                    task.cancel()
+                if executions:
+                    await asyncio.gather(*executions, return_exceptions=True)
+                await interrupt_unfinished_tasks()
+                # A later lifespan in the same process must not expose stale status.
+                task_queue._tasks.clear()
+        finally:
+            try:
+                await close_db()
+            finally:
+                lock.release()
+                logger.info("Database connections closed; lifecycle lock released")
 
 
 app = FastAPI(

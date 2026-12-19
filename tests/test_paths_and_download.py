@@ -12,41 +12,33 @@ from omicsflow.services.paths import StorageLayout
 
 
 # --------------------------------------------------------------- path safety
-def test_run_dir_sanitises_traversal(tmp_path, monkeypatch):
-    from omicsflow.services import paths
-
+@pytest.mark.parametrize("run_id", ["../../etc/passwd", "/tmp/passwd", "a/b", "a\\b", "..", "", "   ", " name "])
+def test_run_dir_rejects_unsafe_ids_without_alias_or_side_effects(tmp_path, monkeypatch, run_id):
+    """Unsafe IDs must not escape, alias another run, or create directories."""
     layout = StorageLayout()
-    monkeypatch.setattr(layout, "_resolve", lambda key: tmp_path / key)
+    root = tmp_path / "output"
+    root.mkdir()
+    existing = root / "passwd"
+    existing.mkdir()
+    marker = existing / "marker"
+    marker.write_text("unchanged")
+    monkeypatch.setattr(type(layout), "output_dir", property(lambda self: root))
 
-    created = layout.run_dir("../../etc/passwd")
-    assert created.parent == (tmp_path / "output").resolve() or created.parent.parent == tmp_path / "output"
-    # the escape must be flattened to a single segment
-    assert ".." not in str(created.relative_to(tmp_path / "output"))
-    assert created.name == "passwd"
+    with pytest.raises(ValueError, match="run_id"):
+        layout.run_dir(run_id)
+
+    assert list(root.iterdir()) == [existing]
+    assert marker.read_text() == "unchanged"
+    assert set(tmp_path.iterdir()) == {root}
 
 
-def test_run_dir_sanitises_traversal(tmp_path, monkeypatch):
-    """A run_id from a task record must not escape the runs directory."""
-    from omicsflow.services.paths import StorageLayout
-
+def test_run_dir_preserves_valid_id(tmp_path, monkeypatch):
     layout = StorageLayout()
-    # `output_dir` is a property resolving through omicsflow.paths; patch the
-    # property itself rather than an internal method.
-    monkeypatch.setattr(type(layout), "output_dir", property(lambda self: tmp_path / "output"))
-
-    created = layout.run_dir("../../etc/passwd")
-    assert created.parent == (tmp_path / "output")
-    assert created.name == "passwd"
-    assert ".." not in str(created)
-
-
-def test_run_dir_rejects_empty_id(tmp_path, monkeypatch):
-    from omicsflow.services.paths import StorageLayout
-
-    layout = StorageLayout()
-    monkeypatch.setattr(type(layout), "output_dir", property(lambda self: tmp_path / "output"))
-    created = layout.run_dir("   ")
-    assert created.name == "run"
+    root = tmp_path / "output"
+    monkeypatch.setattr(type(layout), "output_dir", property(lambda self: root))
+    created = layout.run_dir("run-1.v2")
+    assert created == root / "run-1.v2"
+    assert created.is_dir()
 
 
 def test_storage_layout_does_not_create_dirs_on_import(tmp_path):

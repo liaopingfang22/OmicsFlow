@@ -26,6 +26,7 @@ process STAR_ALIGN {
     tag "STAR_ALIGN on ${sample}"
     container "quay.io/biocontainers/star:2.7.11b--h0033a4d_7"
     cpus params.threads ?: 8
+    publishDir "${params.output_dir}", mode: 'copy'
 
     input:
     tuple val(sample), path(read1), path(read2)

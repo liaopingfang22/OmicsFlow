@@ -2,6 +2,7 @@
 Automatic analysis report generator.
 Generates Markdown/QC reports after pipeline completion.
 """
+import math
 import os
 import csv
 import json
@@ -11,6 +12,20 @@ from datetime import datetime
 from typing import Optional, Dict, List
 
 logger = logging.getLogger("omicsflow.report")
+
+
+def _as_float(value):
+    """Parse a numeric cell; NA / empty / non-finite -> None."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.upper() in {"NA", "NAN", "N/A", "NULL", "INF", "-INF", "+INF"}:
+        return None
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 class ReportGenerator:
@@ -52,21 +67,27 @@ class ReportGenerator:
             f"|------|-----|",
         ]
 
-        # Check for STAR output
-        star_logs = list(output_dir.rglob("*.Log.final.out"))
+        # Check for STAR output: one row per sample (file name minus .Log.final.out)
+        star_logs = sorted(output_dir.rglob("*.Log.final.out"))
         if star_logs:
-            for log in star_logs[:3]:
+            lines.append(f"| 样本 | 总输入 Reads | 唯一比对 Reads | 唯一比对率 |")
+            lines.append(f"|------|-------------|---------------|-----------|")
+            for log in star_logs:
+                sample = log.name[: -len(".Log.final.out")] or log.stem
+                values = {
+                    "Number of input reads": "",
+                    "Uniquely mapped reads number": "",
+                    "Uniquely mapped reads %": "",
+                }
                 content = log.read_text(errors="ignore")
                 for line in content.split("\n"):
-                    if "Number of input reads" in line:
-                        reads = line.split("|")[-1].strip()
-                        lines.append(f"| 总输入 Reads | {reads} |")
-                    elif "Uniquely mapped reads number" in line:
-                        mapped = line.split("|")[-1].strip()
-                        lines.append(f"| 唯一比对 Reads | {mapped} |")
-                    elif "Uniquely mapped reads %" in line:
-                        pct = line.split("|")[-1].strip()
-                        lines.append(f"| 唯一比对率 | {pct} |")
+                    for key in values:
+                        if key in line:
+                            values[key] = line.split("|")[-1].strip()
+                lines.append(
+                    f"| {sample} | {values['Number of input reads']} | "
+                    f"{values['Uniquely mapped reads number']} | {values['Uniquely mapped reads %']} |"
+                )
 
         # Check for Salmon quant
         salmon_counts = list(output_dir.rglob("*.merged.gene_counts.tsv"))
@@ -147,23 +168,41 @@ class ReportGenerator:
             f"",
         ]
 
-        result_files = list(output_dir.rglob("*_results.csv"))
+        result_files = sorted(output_dir.rglob("*_results.csv"))
         if result_files:
             lines.append(f"## 1. 差异基因统计")
             lines.append(f"")
-            lines.append(f"| 对比组 | 总基因数 | DEGs (padj<0.05) | 上调 | 下调 |")
-            lines.append(f"|--------|---------|-----------------|------|------|")
-            
+            lines.append(f"| 对比组 | 总基因数 | DEGs (padj/FDR<0.05) | 上调 | 下调 |")
+            lines.append(f"|--------|---------|---------------------|------|------|")
+
             for rf in result_files:
                 name = rf.stem.replace("_results", "")
-                with open(rf) as f:
+                with open(rf, newline="", encoding="utf-8", errors="replace") as f:
                     reader = csv.DictReader(f)
                     rows = list(reader)
-                    total = len(rows)
-                    sig = sum(1 for r in rows if r.get("padj") and float(r["padj"]) < 0.05)
-                    up = sum(1 for r in rows if r.get("padj") and r.get("log2FoldChange") and float(r["padj"]) < 0.05 and float(r["log2FoldChange"]) > 0)
-                    down = sig - up
-                lines.append(f"| {name} | {total} | {sig} | {up} | {down} |")
+                    fields = reader.fieldnames or []
+                total = len(rows)
+                # DESeq2 writes padj/log2FoldChange; edgeR writes FDR/logFC.
+                padj_key = next((k for k in ("padj", "FDR", "adj.P.Val", "qvalue") if k in fields), None)
+                lfc_key = next((k for k in ("log2FoldChange", "logFC", "log2FC") if k in fields), None)
+                if not padj_key:
+                    lines.append(f"| {name} | {total} | — (未识别 padj/FDR 列) | — | — |")
+                    continue
+                sig = up = down = 0
+                for row in rows:
+                    q = _as_float(row.get(padj_key))
+                    if q is None or q >= 0.05:
+                        continue
+                    sig += 1
+                    lfc = _as_float(row.get(lfc_key)) if lfc_key else None
+                    if lfc is not None and lfc > 0:
+                        up += 1
+                    elif lfc is not None and lfc < 0:
+                        down += 1
+                if lfc_key:
+                    lines.append(f"| {name} | {total} | {sig} | {up} | {down} |")
+                else:
+                    lines.append(f"| {name} | {total} | {sig} | — | — |")
 
         lines.extend([
             f"",
@@ -191,8 +230,10 @@ class ReportGenerator:
         if reports:
             lines.append(f"## 1. 物种丰度 (Top 20)")
             lines.append(f"")
-            for rp in reports[:1]:
-                with open(rp) as f:
+            for rp in sorted(reports):
+                lines.append(f"### {rp.name}")
+                lines.append(f"")
+                with open(rp, encoding="utf-8", errors="replace") as f:
                     reader = csv.DictReader(f, delimiter="\t")
                     lines.append(f"| 物种 | Reads | 比例 |")
                     lines.append(f"|------|-------|------|")

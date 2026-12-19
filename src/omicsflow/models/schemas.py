@@ -101,6 +101,7 @@ class TaskCreate(TaskBase):
 class TaskResponse(TaskBase):
     id: str
     status: str
+    outcome_unconfirmed: bool = False
     pipeline_id: Optional[str]
     dataset_id: Optional[str]
     owner_id: Optional[str]

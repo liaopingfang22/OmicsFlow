@@ -116,15 +116,17 @@ class StorageLayout:
     def run_dir(self, run_id: str) -> Path:
         """Per-run working directory.
 
-        ``run_id`` is attacker-influenced (it comes from task records), so it is
-        reduced to a single path segment before being joined. Without this,
-        ``../../etc`` in a task id would escape the runs directory.
+        Reject unsafe or ambiguous IDs rather than silently aliasing them.
+        Also reject a pre-existing symlink that resolves outside the root.
         """
-        import os as _os
+        import re
 
-        safe = _os.path.basename(str(run_id).strip()) or "run"
-        safe = safe.replace("\x00", "").replace(os.sep, "_") if os.sep in safe else safe.replace("\x00", "")
-        path = self.output_dir / safe
+        if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id) or run_id in {".", ".."}:
+            raise ValueError("run_id must be a non-empty safe path segment")
+        root = self.output_dir.resolve()
+        path = root / run_id
+        if path.resolve().parent != root:
+            raise ValueError("run_id resolves outside the runs directory")
         self._ensure(path)
         return path
 
